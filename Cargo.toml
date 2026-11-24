@@ -1,0 +1,12 @@
+[package]
+name = "ruvion-protocol"
+version = "1.0.0-alpha.1"
+edition = "2024"
+description = "Ruvion robot host protocol: UDP wire format, session rules and a host client"
+
+[features]
+default = ["std"]
+# The blocking UDP host client (`host`). Off for a no_std robot firmware.
+std = []
+
+[dependencies]

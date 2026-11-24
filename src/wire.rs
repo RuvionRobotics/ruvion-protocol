@@ -1,0 +1,741 @@
+//! Wire format of the host protocol: fixed-size little-endian datagrams,
+//! hand-parsed and hand-encoded — no serde, no alloc. The parser is fuzz-safe
+//! by construction: exact length, magic/version, in-range enums and finite
+//! floats, or the datagram is dropped (return `None`; the caller counts drops).
+//!
+//! Byte-exact layouts live in `docs/protocol.md` §3 — keep both in sync; the
+//! round-trip tests in `tests.rs` are the executable spec.
+
+use crate::Arm;
+
+pub const MAGIC: [u8; 2] = *b"LG";
+/// The protocol's MAJOR version, carried in every header (see the crate docs).
+pub const VERSION: u8 = 1;
+/// The robot's UDP port.
+pub const PORT: u16 = 47700;
+
+pub const MSG_COMMAND: u8 = 0x01;
+pub const MSG_QUERY: u8 = 0x02;
+pub const MSG_SESSION_CONFIG: u8 = 0x03;
+/// Drive service (zero / encoder or motor calibration / abort / status) for ONE
+/// drive. Only on robots that report [`CAP_DRIVE_SERVICE`]. (0x04/0x84 were
+/// CONNECT/CONNECT_ACK and stay retired, so a leftover sender of those can
+/// never be mistaken for this.)
+pub const MSG_DRIVE_SERVICE: u8 = 0x05;
+pub const MSG_TELEMETRY: u8 = 0x81;
+pub const MSG_INFO: u8 = 0x82;
+pub const MSG_CONFIG_ACK: u8 = 0x83;
+pub const MSG_SERVICE_ACK: u8 = 0x85;
+
+pub const COMMAND_LEN: usize = 240;
+pub const QUERY_LEN: usize = 8;
+pub const SESSION_CONFIG_LEN: usize = 19;
+pub const TELEMETRY_LEN: usize = 253;
+pub const INFO_LEN: usize = 237;
+pub const CONFIG_ACK_LEN: usize = 23;
+pub const DRIVE_SERVICE_LEN: usize = 12;
+pub const SERVICE_ACK_LEN: usize = 20;
+/// Big enough for any protocol datagram (RX/TX scratch).
+pub const MAX_LEN: usize = TELEMETRY_LEN;
+
+// INFO capability bits: what this robot implements beyond the core
+// (COMMAND / QUERY / SESSION_CONFIG / TELEMETRY, which every robot has).
+/// DRIVE_SERVICE: zero and calibrate single drives over the protocol.
+pub const CAP_DRIVE_SERVICE: u16 = 1 << 0;
+
+// TELEMETRY state_flags bits.
+pub const FLAG_STOPPING: u8 = 1 << 0;
+pub const FLAG_FAULT_LATCHED: u8 = 1 << 1;
+pub const FLAG_CALIB_PRESENT: u8 = 1 << 2;
+pub const FLAG_BUS_HEALTHY: u8 = 1 << 3;
+// b4 is FREE (it carried the retired stiffness governor's `gain_governed`).
+
+// Fault-cause bits (TELEMETRY/INFO `fault_bits`; latched until acknowledged).
+pub const FAULT_BUS_DEAD: u16 = 1 << 0;
+pub const FAULT_DRIVE_FAULT: u16 = 1 << 1;
+pub const FAULT_DRIVE_DROPOUT: u16 = 1 << 2;
+pub const FAULT_SENSOR: u16 = 1 << 3;
+pub const FAULT_CALIB_FLASH: u16 = 1 << 4;
+/// The MOTION watchdog tripped: the host's stream went stale while energised and
+/// the arm was quick-stopped. A latching fault like any other (2026-07-17) — it
+/// used to quick-stop and then let the SAME stream re-qualify on its own after
+/// ~100 ms, which turns a stuttering stream into an enable→trip→enable cycle
+/// (felt as the arm juddering). Recovery is the normal fault ack: stream
+/// `desired = Idle`, then operate again.
+pub const FAULT_WATCHDOG: u16 = 1 << 5;
+
+// Event codes (latest-only; ride every TELEMETRY until replaced).
+pub const EVT_NONE: u8 = 0;
+pub const EVT_WATCHDOG_TRIPPED: u8 = 1;
+pub const EVT_FAULT_LATCHED: u8 = 2;
+pub const EVT_FAULT_CLEARED: u8 = 3;
+pub const EVT_CALIB_DONE: u8 = 4;
+pub const EVT_CALIB_FAILED: u8 = 5;
+pub const EVT_OPERATE_REJECTED: u8 = 6;
+pub const EVT_CONFIG_APPLIED: u8 = 7;
+pub const EVT_CONFIG_REJECTED: u8 = 8;
+
+// EVT_CALIB_FAILED detail codes.
+pub const CALIB_FAIL_STREAM: u16 = 1;
+pub const CALIB_FAIL_FIT: u16 = 2;
+pub const CALIB_FAIL_FLASH: u16 = 3;
+pub const CALIB_FAIL_ABORTED: u16 = 4;
+/// Reserved (was: firmware without protocol calibration).
+pub const CALIB_FAIL_UNAVAILABLE: u16 = 5;
+/// Already calibrated this power cycle — power-cycle the robot to recalibrate
+/// (one successful run per boot, by design; aborted runs stay retryable).
+pub const CALIB_FAIL_ONCE_PER_BOOT: u16 = 6;
+
+// EVT_OPERATE_REJECTED detail bits.
+pub const REJ_NO_CALIB: u16 = 1 << 0;
+pub const REJ_BUS: u16 = 1 << 1;
+// bit 2 (was REJ_NONCE) is retired — there is no connection nonce any more.
+pub const REJ_FAULT_LATCHED: u16 = 1 << 3;
+/// A drive service (zero/calibration of one drive) is running.
+pub const REJ_SERVICE: u16 = 1 << 4;
+
+// CONFIG_ACK status codes.
+pub const CONFIG_OK: u8 = 0;
+pub const CONFIG_NOT_IDLE: u8 = 1;
+pub const CONFIG_OUT_OF_RANGE: u8 = 2;
+
+// SERVICE_ACK status codes.
+/// STATUS asked about a drive that has no job (none ran, or another drive's).
+pub const SVC_NONE: u8 = 0;
+pub const SVC_RUNNING: u8 = 1;
+pub const SVC_DONE: u8 = 2;
+/// Ran and failed; `reason` is a `SVC_FAIL_*`, `drive_error` the drive's own code.
+pub const SVC_FAILED: u8 = 3;
+/// Not started; `reason` is a `SVC_REFUSE_*`.
+pub const SVC_REFUSED: u8 = 4;
+/// Stopped by an ABORT.
+pub const SVC_ABORTED: u8 = 5;
+
+// SERVICE_ACK reason codes, for SVC_REFUSED.
+/// The session is not IDLE (operating, calibrating) or a fault is latched.
+pub const SVC_REFUSE_NOT_IDLE: u8 = 1;
+/// Another job is running — one drive at a time, whichever the op.
+pub const SVC_REFUSE_BUSY: u8 = 2;
+/// No such drive on this robot, or it does not answer.
+pub const SVC_REFUSE_NO_DRIVE: u8 = 3;
+
+// SERVICE_ACK reason codes, for SVC_FAILED.
+pub const SVC_FAIL_TIMEOUT: u8 = 1;
+/// The drive went to Fault; its error code is in `drive_error`.
+pub const SVC_FAIL_DRIVE_FAULT: u8 = 2;
+/// Zero: the drive does not read ~0 after a restart. Calibration: the drive
+/// rejected what it measured on its re-check.
+pub const SVC_FAIL_NOT_STORED: u8 = 3;
+/// The host stopped repeating the request while a calibration ran (dead man).
+pub const SVC_FAIL_HOST_SILENT: u8 = 4;
+
+/// The host's declared mode — carried in EVERY command (desired-state pattern:
+/// idempotent, so packet loss needs no acknowledgement; the stream is the retry).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesiredMode {
+    Idle,
+    Operate,
+    Calibrate,
+}
+
+/// One arm's share of a COMMAND: the target motion, the feedforward torque and
+/// the per-joint stiffness scale (the gain door turns each into kp/kd).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArmCommand {
+    pub target_position: [f32; 7],
+    pub target_velocity: [f32; 7],
+    pub tau_ff: [f32; 7],
+    pub scale: [f32; 7],
+}
+
+impl ArmCommand {
+    /// Hold-at-zero with zero authority — the parse-independent safe default.
+    pub const ZERO: Self = Self {
+        target_position: [0.0; 7],
+        target_velocity: [0.0; 7],
+        tau_ff: [0.0; 7],
+        scale: [0.0; 7],
+    };
+}
+
+/// The 250 Hz host command (latest wins by `seq`).
+///
+/// Wire bytes 8..12 are RESERVED (sent zero) — they carried the connection
+/// nonce before the connection model was retired; kept as padding so the
+/// datagram length and every downstream offset are unchanged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CommandMsg {
+    pub seq: u32,
+    pub desired: DesiredMode,
+    pub left: ArmCommand,
+    pub right: ArmCommand,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QueryMsg {
+    pub token: u32,
+}
+
+/// Session envelope derating + stream timing, applied only while not energised.
+///
+/// A PARTIAL UPDATE: every field has a "keep the current value" encoding — `0` for
+/// the derates/divider/cycles, `GRAV_COMP_KEEP` for gravity. Still idempotent
+/// (sending the same message twice changes nothing), but naming one field can
+/// never move another. `0` is outside every valid range, so it is unambiguous.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SessionConfigMsg {
+    pub token: u32,
+    /// `0` = keep current, else the absolute derate ∈ [0.1, 1].
+    pub gain_derate: f32,
+    /// `0` = keep current, else the absolute derate ∈ [0.2, 1].
+    pub vel_derate: f32,
+    /// Cyclic COMMAND + TELEMETRY period as 2 kHz TICKS PER MESSAGE (the divider):
+    /// rate = 2000/divider Hz, `2..=200` (1000..10 Hz). 0 = keep current. Ticks, not
+    /// Hz, so the acked rate is EXACT — no rounding (the host may offer an Hz helper).
+    /// Faster is genuinely better here (measured: 1 kHz round-trips in 1.07 ms vs
+    /// 2.52 ms at 250 Hz) — but only since the W5500 SPI runs at 50 MHz; see
+    /// `SessionConfig::merge`.
+    pub stream_divider: u16,
+    /// Watchdog = this many stream cycles (2..=5); the effective timeout is
+    /// `clamp(cycles × divider, 8, 600)` control ticks = 4..300 ms robot-side.
+    /// RATE-RELATIVE by design: a faster stream notices loss faster.
+    /// 0 = keep current.
+    /// Gravity compensation, tri-state so config stays idempotent like the rest:
+    /// 0 = keep current, 1 = ON (default, safe), 2 = OFF (pure torque mode — the
+    /// policy provides its own gravity hold). OFF only removes the controller's
+    /// gravity feedforward; the FAILURE path (watchdog/fault → quick-stop → the
+    /// drives' eddy brake) is unchanged and model-independent, so torque mode
+    /// does not weaken the safe state.
+    pub gravity_comp: u8,
+}
+
+/// SessionConfigMsg::gravity_comp tri-state values.
+pub const GRAV_COMP_KEEP: u8 = 0;
+pub const GRAV_COMP_ON: u8 = 1;
+pub const GRAV_COMP_OFF: u8 = 2;
+
+/// What a DRIVE_SERVICE asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceOp {
+    /// Report the drive and its latest job; starts nothing.
+    Status,
+    /// Store where the drive's output stands now as its zero (drive flash),
+    /// then restart it and check it reads ~0. Nothing moves.
+    Zero,
+    /// Calibrate the encoders only, keeping the stored motor parameters — what
+    /// an assembled joint can do. **The drive moves**: a direct drive walks into
+    /// both of its stops, a geared one turns its motor a revolution each way.
+    CalibrateEncoders,
+    /// Full calibration (motor parameters too). **The drive moves**, faster and
+    /// further than for the encoders alone; meant for a free shaft.
+    CalibrateMotor,
+    /// Stop the running job on this drive now (the drive is restarted).
+    Abort,
+}
+
+impl ServiceOp {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Status => 0,
+            Self::Zero => 1,
+            Self::CalibrateEncoders => 2,
+            Self::CalibrateMotor => 3,
+            Self::Abort => 4,
+        }
+    }
+
+    pub const fn from_code(c: u8) -> Option<Self> {
+        Some(match c {
+            0 => Self::Status,
+            1 => Self::Zero,
+            2 => Self::CalibrateEncoders,
+            3 => Self::CalibrateMotor,
+            4 => Self::Abort,
+            _ => return None,
+        })
+    }
+
+    /// Whether the op makes the drive move.
+    pub const fn moves(self) -> bool {
+        matches!(self, Self::CalibrateEncoders | Self::CalibrateMotor)
+    }
+}
+
+/// One service request for ONE drive of one arm. One-shot exchange like QUERY:
+/// idempotent by `token`. A new token starts a job; the host then REPEATS the
+/// same datagram (same token) until the ack says DONE / FAILED / ABORTED —
+/// every repeat is answered with the job's current state and starts nothing.
+/// While a moving job runs, the repeats are also its dead man: if they stop,
+/// the robot aborts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriveServiceMsg {
+    pub token: u32,
+    pub arm: Arm,
+    /// The arm's drive 1..=7 — a drive, not a joint: the wrist's two motors
+    /// are drives 6 and 7.
+    pub drive: u8,
+    pub op: ServiceOp,
+}
+
+/// The answer to a DRIVE_SERVICE, with a snapshot of the drive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ServiceAckMsg {
+    pub token: u32,
+    pub arm: Arm,
+    pub drive: u8,
+    pub op: ServiceOp,
+    /// `SVC_*`.
+    pub status: u8,
+    /// `SVC_REFUSE_*` / `SVC_FAIL_*`, 0 otherwise.
+    pub reason: u8,
+    /// Percent, while RUNNING.
+    pub progress: u8,
+    /// The drive's state code as it reports it (0xFF = no reply).
+    pub drive_state: u8,
+    /// The drive's error code (0 = none).
+    pub drive_error: u8,
+    /// The drive's position as it reports it [rad, output side, within half a
+    /// turn of its zero] — after a ZERO, this is what proves it.
+    pub position: f32,
+}
+
+/// Any valid host→robot datagram.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HostMsg {
+    Command(CommandMsg),
+    Query(QueryMsg),
+    Config(SessionConfigMsg),
+    DriveService(DriveServiceMsg),
+}
+
+/// One arm's share of a TELEMETRY.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArmTelemetry {
+    pub position: [f32; 7],
+    pub velocity: [f32; 7],
+    pub torque_cmd: [f32; 7],
+    pub torque_act: [f32; 7],
+}
+
+impl ArmTelemetry {
+    pub const ZERO: Self = Self {
+        position: [0.0; 7],
+        velocity: [0.0; 7],
+        torque_cmd: [0.0; 7],
+        torque_act: [0.0; 7],
+    };
+}
+
+/// The 250 Hz robot telemetry (state + event piggyback + both arms).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TelemetryMsg {
+    pub tick: u32,
+    pub state: u8,
+    pub state_flags: u8,
+    pub fault_bits: u16,
+    pub last_cmd_seq: u32,
+    pub cmd_age_ticks: u16,
+    pub evt_seq: u32,
+    pub evt_code: u8,
+    pub evt_detail: u16,
+    pub left: ArmTelemetry,
+    pub right: ArmTelemetry,
+    /// Calibration progress in percent (0..100), meaningful while the state is
+    /// CALIBRATING; 0 otherwise. A ~15 min run is otherwise indistinguishable
+    /// from a hang.
+    pub calib_progress: u8,
+}
+
+/// The QUERY response: identity, protocol version and capabilities, and the
+/// session-effective limits. QUERY is read-only — anyone may ask, and the
+/// answer commits nothing. A host asks it first and knows what it talks to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InfoMsg {
+    pub token: u32,
+    /// The protocol MINOR this robot implements (MAJOR is the header byte).
+    pub protocol_minor: u8,
+    /// `CAP_*` bits: what it implements beyond the core.
+    pub capabilities: u16,
+    pub state: u8,
+    pub state_flags: u8,
+    pub fault_bits: u16,
+    pub build_id: u32,
+    pub model_hash: u32,
+    /// Connected arms, bit 0 = left, bit 1 = right (same encoding for `calib_present`).
+    pub connected: u8,
+    pub calib_present: u8,
+    pub tau_limit: [f32; 7],
+    pub v_max: [f32; 7],
+    pub a_max: [f32; 7],
+    pub kp_max: [f32; 7],
+    pub kd_max: [f32; 7],
+    pub pos_lo: [f32; 7],
+    pub pos_hi: [f32; 7],
+    pub gain_derate: f32,
+    pub vel_derate: f32,
+    /// Session-effective stream divider (2 kHz ticks per message; rate = 2000/divider Hz)
+    /// and watchdog [control ticks].
+    pub stream_divider: u16,
+    pub watchdog_ticks: u16,
+    /// Gravity compensation in force: 1 = ON (default), 0 = OFF (pure torque mode).
+    pub gravity_comp: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConfigAckMsg {
+    pub token: u32,
+    pub status: u8,
+    /// The values in force (read-back — regardless of `status`).
+    pub gain_derate: f32,
+    pub vel_derate: f32,
+    pub stream_divider: u16,
+    /// Gravity compensation in force (read-back): 1 = ON, 0 = OFF.
+    pub gravity_comp: u8,
+}
+
+/// Any valid robot→host datagram (host-side parsing; the robot only encodes these).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RobotMsg {
+    Telemetry(TelemetryMsg),
+    Info(InfoMsg),
+    ConfigAck(ConfigAckMsg),
+    ServiceAck(ServiceAckMsg),
+}
+
+// ---- little-endian primitives ----------------------------------------------
+
+#[inline]
+fn u16_at(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+
+#[inline]
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+/// Finite-checked f32 read — NaN/Inf anywhere rejects the whole datagram.
+#[inline]
+fn f32_at(b: &[u8], o: usize) -> Option<f32> {
+    let v = f32::from_bits(u32_at(b, o));
+    v.is_finite().then_some(v)
+}
+
+fn f32x7_at(b: &[u8], o: usize) -> Option<[f32; 7]> {
+    let mut out = [0.0f32; 7];
+    for k in 0..7 {
+        out[k] = f32_at(b, o + 4 * k)?;
+    }
+    Some(out)
+}
+
+#[inline]
+fn put_u16(b: &mut [u8], o: usize, v: u16) {
+    b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn put_u32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn put_f32(b: &mut [u8], o: usize, v: f32) {
+    put_u32(b, o, v.to_bits());
+}
+
+fn put_f32x7(b: &mut [u8], o: usize, v: &[f32; 7]) {
+    for k in 0..7 {
+        put_f32(b, o + 4 * k, v[k]);
+    }
+}
+
+fn put_header(b: &mut [u8], msg_type: u8) {
+    b[0] = MAGIC[0];
+    b[1] = MAGIC[1];
+    b[2] = VERSION;
+    b[3] = msg_type;
+}
+
+// ---- parsing (both directions share the header check) -----------------------
+
+/// Header + exact-length gate; returns the message type.
+fn checked_type(buf: &[u8]) -> Option<u8> {
+    if buf.len() < 4 || buf[0..2] != MAGIC || buf[2] != VERSION {
+        return None;
+    }
+    Some(buf[3])
+}
+
+fn arm_command_at(b: &[u8], o: usize) -> Option<ArmCommand> {
+    Some(ArmCommand {
+        target_position: f32x7_at(b, o)?,
+        target_velocity: f32x7_at(b, o + 28)?,
+        tau_ff: f32x7_at(b, o + 56)?,
+        scale: f32x7_at(b, o + 84)?,
+    })
+}
+
+fn put_arm_command(b: &mut [u8], o: usize, a: &ArmCommand) {
+    put_f32x7(b, o, &a.target_position);
+    put_f32x7(b, o + 28, &a.target_velocity);
+    put_f32x7(b, o + 56, &a.tau_ff);
+    put_f32x7(b, o + 84, &a.scale);
+}
+
+fn arm_telemetry_at(b: &[u8], o: usize) -> Option<ArmTelemetry> {
+    Some(ArmTelemetry {
+        position: f32x7_at(b, o)?,
+        velocity: f32x7_at(b, o + 28)?,
+        torque_cmd: f32x7_at(b, o + 56)?,
+        torque_act: f32x7_at(b, o + 84)?,
+    })
+}
+
+fn put_arm_telemetry(b: &mut [u8], o: usize, a: &ArmTelemetry) {
+    put_f32x7(b, o, &a.position);
+    put_f32x7(b, o + 28, &a.velocity);
+    put_f32x7(b, o + 56, &a.torque_cmd);
+    put_f32x7(b, o + 84, &a.torque_act);
+}
+
+/// Parse a host→robot datagram (the robot's RX path).
+pub fn parse_host(buf: &[u8]) -> Option<HostMsg> {
+    match checked_type(buf)? {
+        MSG_COMMAND if buf.len() == COMMAND_LEN => {
+            let desired = match buf[12] {
+                0 => DesiredMode::Idle,
+                1 => DesiredMode::Operate,
+                2 => DesiredMode::Calibrate,
+                _ => return None,
+            };
+            Some(HostMsg::Command(CommandMsg {
+                seq: u32_at(buf, 4),
+                // bytes 8..12 reserved (was nonce) — ignored.
+                desired,
+                left: arm_command_at(buf, 16)?,
+                right: arm_command_at(buf, 128)?,
+            }))
+        }
+        MSG_QUERY if buf.len() == QUERY_LEN => Some(HostMsg::Query(QueryMsg { token: u32_at(buf, 4) })),
+        MSG_SESSION_CONFIG if buf.len() == SESSION_CONFIG_LEN => {
+            Some(HostMsg::Config(SessionConfigMsg {
+                token: u32_at(buf, 4),
+                gain_derate: f32_at(buf, 8)?,
+                vel_derate: f32_at(buf, 12)?,
+                stream_divider: u16_at(buf, 16),
+                gravity_comp: buf[18],
+            }))
+        }
+        MSG_DRIVE_SERVICE if buf.len() == DRIVE_SERVICE_LEN => {
+            let drive = buf[9];
+            if !(1..=7).contains(&drive) {
+                return None;
+            }
+            Some(HostMsg::DriveService(DriveServiceMsg {
+                token: u32_at(buf, 4),
+                arm: Arm::from_index(buf[8])?,
+                drive,
+                op: ServiceOp::from_code(buf[10])?,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Parse a robot→host datagram (the host tool's RX path; also the round-trip tests).
+pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
+    match checked_type(buf)? {
+        MSG_TELEMETRY if buf.len() == TELEMETRY_LEN => Some(RobotMsg::Telemetry(TelemetryMsg {
+            tick: u32_at(buf, 4),
+            state: buf[8],
+            state_flags: buf[9],
+            fault_bits: u16_at(buf, 10),
+            last_cmd_seq: u32_at(buf, 12),
+            cmd_age_ticks: u16_at(buf, 16),
+            evt_seq: u32_at(buf, 20),
+            evt_code: buf[24],
+            evt_detail: u16_at(buf, 26),
+            left: arm_telemetry_at(buf, 28)?,
+            right: arm_telemetry_at(buf, 140)?,
+            calib_progress: buf[252],
+        })),
+        MSG_INFO if buf.len() == INFO_LEN => Some(RobotMsg::Info(InfoMsg {
+            token: u32_at(buf, 4),
+            protocol_minor: buf[8],
+            // byte 9 reserved.
+            capabilities: u16_at(buf, 10),
+            state: buf[12],
+            state_flags: buf[13],
+            fault_bits: u16_at(buf, 14),
+            build_id: u32_at(buf, 16),
+            model_hash: u32_at(buf, 20),
+            connected: buf[24],
+            calib_present: buf[25],
+            tau_limit: f32x7_at(buf, 28)?,
+            v_max: f32x7_at(buf, 56)?,
+            a_max: f32x7_at(buf, 84)?,
+            kp_max: f32x7_at(buf, 112)?,
+            kd_max: f32x7_at(buf, 140)?,
+            pos_lo: f32x7_at(buf, 168)?,
+            pos_hi: f32x7_at(buf, 196)?,
+            gain_derate: f32_at(buf, 224)?,
+            vel_derate: f32_at(buf, 228)?,
+            stream_divider: u16_at(buf, 232),
+            watchdog_ticks: u16_at(buf, 234),
+            gravity_comp: buf[236],
+        })),
+        MSG_CONFIG_ACK if buf.len() == CONFIG_ACK_LEN => Some(RobotMsg::ConfigAck(ConfigAckMsg {
+            token: u32_at(buf, 4),
+            status: buf[8],
+            gain_derate: f32_at(buf, 12)?,
+            vel_derate: f32_at(buf, 16)?,
+            stream_divider: u16_at(buf, 20),
+
+            gravity_comp: buf[22],
+        })),
+        MSG_SERVICE_ACK if buf.len() == SERVICE_ACK_LEN => Some(RobotMsg::ServiceAck(ServiceAckMsg {
+            token: u32_at(buf, 4),
+            arm: Arm::from_index(buf[8])?,
+            drive: buf[9],
+            op: ServiceOp::from_code(buf[10])?,
+            status: buf[11],
+            reason: buf[12],
+            progress: buf[13],
+            drive_state: buf[14],
+            drive_error: buf[15],
+            position: f32_at(buf, 16)?,
+        })),
+        _ => None,
+    }
+}
+
+// ---- encoding (each returns the exact length written, `None` if `out` is short) ----
+
+pub fn encode_command(m: &CommandMsg, out: &mut [u8]) -> Option<usize> {
+    let b = out.get_mut(..COMMAND_LEN)?;
+    b.fill(0); // bytes 8..12 (reserved, was nonce) stay zero
+    put_header(b, MSG_COMMAND);
+    put_u32(b, 4, m.seq);
+    b[12] = match m.desired {
+        DesiredMode::Idle => 0,
+        DesiredMode::Operate => 1,
+        DesiredMode::Calibrate => 2,
+    };
+    put_arm_command(b, 16, &m.left);
+    put_arm_command(b, 128, &m.right);
+    Some(COMMAND_LEN)
+}
+
+pub fn encode_query(m: &QueryMsg, out: &mut [u8]) -> Option<usize> {
+    let b = out.get_mut(..QUERY_LEN)?;
+    put_header(b, MSG_QUERY);
+    put_u32(b, 4, m.token);
+    Some(QUERY_LEN)
+}
+
+pub fn encode_session_config(m: &SessionConfigMsg, out: &mut [u8]) -> Option<usize> {
+    let b = out.get_mut(..SESSION_CONFIG_LEN)?;
+    put_header(b, MSG_SESSION_CONFIG);
+    put_u32(b, 4, m.token);
+    put_f32(b, 8, m.gain_derate);
+    put_f32(b, 12, m.vel_derate);
+    put_u16(b, 16, m.stream_divider);
+    b[18] = m.gravity_comp;
+    Some(SESSION_CONFIG_LEN)
+}
+
+pub fn encode_telemetry(m: &TelemetryMsg, out: &mut [u8]) -> Option<usize> {
+    let b = out.get_mut(..TELEMETRY_LEN)?;
+    b.fill(0);
+    put_header(b, MSG_TELEMETRY);
+    put_u32(b, 4, m.tick);
+    b[8] = m.state;
+    b[9] = m.state_flags;
+    put_u16(b, 10, m.fault_bits);
+    put_u32(b, 12, m.last_cmd_seq);
+    put_u16(b, 16, m.cmd_age_ticks);
+    put_u32(b, 20, m.evt_seq);
+    b[24] = m.evt_code;
+    put_u16(b, 26, m.evt_detail);
+    put_arm_telemetry(b, 28, &m.left);
+    put_arm_telemetry(b, 140, &m.right);
+    b[252] = m.calib_progress.min(100);
+    Some(TELEMETRY_LEN)
+}
+
+pub fn encode_info(m: &InfoMsg, out: &mut [u8]) -> Option<usize> {
+    let b = out.get_mut(..INFO_LEN)?;
+    b.fill(0);
+    put_header(b, MSG_INFO);
+    put_u32(b, 4, m.token);
+    b[8] = m.protocol_minor;
+    // byte 9 reserved, left zero by fill above.
+    put_u16(b, 10, m.capabilities);
+    b[12] = m.state;
+    b[13] = m.state_flags;
+    put_u16(b, 14, m.fault_bits);
+    put_u32(b, 16, m.build_id);
+    put_u32(b, 20, m.model_hash);
+    b[24] = m.connected;
+    b[25] = m.calib_present;
+    put_f32x7(b, 28, &m.tau_limit);
+    put_f32x7(b, 56, &m.v_max);
+    put_f32x7(b, 84, &m.a_max);
+    put_f32x7(b, 112, &m.kp_max);
+    put_f32x7(b, 140, &m.kd_max);
+    put_f32x7(b, 168, &m.pos_lo);
+    put_f32x7(b, 196, &m.pos_hi);
+    put_f32(b, 224, m.gain_derate);
+    put_f32(b, 228, m.vel_derate);
+    put_u16(b, 232, m.stream_divider);
+    put_u16(b, 234, m.watchdog_ticks);
+    b[236] = m.gravity_comp;
+    Some(INFO_LEN)
+}
+
+pub fn encode_config_ack(m: &ConfigAckMsg, out: &mut [u8]) -> Option<usize> {
+    let b = out.get_mut(..CONFIG_ACK_LEN)?;
+    b.fill(0);
+    put_header(b, MSG_CONFIG_ACK);
+    put_u32(b, 4, m.token);
+    b[8] = m.status;
+    put_f32(b, 12, m.gain_derate);
+    put_f32(b, 16, m.vel_derate);
+    put_u16(b, 20, m.stream_divider);
+    b[22] = m.gravity_comp;
+    Some(CONFIG_ACK_LEN)
+}
+
+/// DRIVE_SERVICE (12 B): header, token u32 @4, arm u8 @8, drive u8 @9, op u8 @10,
+/// reserved @11 (zero).
+pub fn encode_drive_service(m: &DriveServiceMsg, out: &mut [u8]) -> Option<usize> {
+    let b = out.get_mut(..DRIVE_SERVICE_LEN)?;
+    b.fill(0);
+    put_header(b, MSG_DRIVE_SERVICE);
+    put_u32(b, 4, m.token);
+    b[8] = m.arm.index();
+    b[9] = m.drive;
+    b[10] = m.op.code();
+    Some(DRIVE_SERVICE_LEN)
+}
+
+/// SERVICE_ACK (20 B): header, token u32 @4, arm @8, drive @9, op @10,
+/// status @11, reason @12, progress @13, drive_state @14, drive_error @15,
+/// position f32 @16.
+pub fn encode_service_ack(m: &ServiceAckMsg, out: &mut [u8]) -> Option<usize> {
+    let b = out.get_mut(..SERVICE_ACK_LEN)?;
+    b.fill(0);
+    put_header(b, MSG_SERVICE_ACK);
+    put_u32(b, 4, m.token);
+    b[8] = m.arm.index();
+    b[9] = m.drive;
+    b[10] = m.op.code();
+    b[11] = m.status;
+    b[12] = m.reason;
+    b[13] = m.progress.min(100);
+    b[14] = m.drive_state;
+    b[15] = m.drive_error;
+    put_f32(b, 16, m.position);
+    Some(SERVICE_ACK_LEN)
+}
