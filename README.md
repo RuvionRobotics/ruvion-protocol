@@ -29,3 +29,18 @@ version and capabilities in INFO. This crate's version follows the protocol:
 cargo test                                                       # host
 cargo build --no-default-features --target thumbv7em-none-eabihf # no_std
 ```
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option. Use, change and redistribute it for any purpose, including
+commercially — keep the copyright notice and, under Apache-2.0, the
+[NOTICE](NOTICE) crediting Ruvion Robotics.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
