@@ -128,6 +128,8 @@ pub const SVC_FAIL_DRIVE_FAULT: u8 = 2;
 pub const SVC_FAIL_NOT_STORED: u8 = 3;
 /// The host stopped repeating the request while a calibration ran (dead man).
 pub const SVC_FAIL_HOST_SILENT: u8 = 4;
+/// The drive has no calibration; ZERO needs a calibrated drive.
+pub const SVC_FAIL_UNCALIBRATED: u8 = 5;
 
 /// The host's declared mode — carried in EVERY command (desired-state pattern:
 /// idempotent, so packet loss needs no acknowledgement; the stream is the retry).
