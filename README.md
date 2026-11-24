@@ -3,7 +3,7 @@
 The Ruvion robot host protocol: how a host (AI policy, tool, gamepad) and a
 robot talk over UDP, and the rules both sides keep.
 
-- **Specification:** [`docs/protocol.md`](docs/protocol.md) (German) — byte layouts,
+- **Specification:** [`docs/protocol.md`](docs/protocol.md) — byte layouts,
   state machine, drive services, versioning.
 - **Rust crate:** wire format, session state machine, drive-service desk, session
   config and client core are `no_std` and allocation-free, so a robot firmware
