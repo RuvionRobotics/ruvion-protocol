@@ -9,11 +9,19 @@
 //! cargo run --example robot -- calibrate-encoders left 6 --yes
 //! cargo run --example robot -- calibrate-motor left 6 --yes
 //! cargo run --example robot -- abort left 6
+//! cargo run --example robot -- move left 5 20 --yes
+//! cargo run --example robot -- move left 6 -10 --scale 0.5 --yes
+//! cargo run --example robot -- hold left 60 --scale 0.5 --yes
 //! ```
 //!
 //! `--addr <ip>` talks to another robot than `192.168.10.10`. Calibrations move the drive and
 //! need `--yes`; make sure the travel is free first. Ctrl+C during a calibration stops the
 //! repeats, and the robot aborts it within half a second.
+//!
+//! `move` energises the arm, holding where it stands, takes one joint the given degrees away
+//! from there at [`MOVE_SPEED`] (or `--speed`), holds, takes it back, and returns to Idle.
+//! Every joint gets the stiffness scale `--scale` (default 0.3); the robot decides which joints
+//! it actually energises. Ctrl+C stops the stream, and the robot's watchdog stops the arm.
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -22,6 +30,26 @@ use ruvion_protocol::wire::{self, ServiceAckMsg, ServiceOp};
 use ruvion_protocol::{Arm, Robot};
 
 const DEFAULT_ADDR: &str = "192.168.10.10";
+/// How fast `move` takes the joint [deg/s], unless `--speed` says otherwise.
+const MOVE_SPEED: f32 = 10.0;
+/// The fastest `--speed` [deg/s]: well inside what the robot lets a drive's setpoint move.
+const MOVE_SPEED_MAX: f32 = 20.0;
+/// The largest `move` [deg].
+const MOVE_MAX: f32 = 45.0;
+/// How long `hold` holds unless told otherwise [s].
+const HOLD_SECONDS: f32 = 60.0;
+/// The longest `hold` [s].
+const HOLD_SECONDS_MAX: f32 = 600.0;
+/// The most acceleration `move` asks of a joint [deg/s²]: its speed comes and goes in a
+/// half-cosine over `π·v / (2·MOVE_ACCELERATION)`, smooth in acceleration too. Well inside what
+/// the robot lets a drive's setpoint do (3 rad/s² at the motor, ~170 deg/s²), so the drive's own
+/// limiter never cuts in: a speed that jumped made the joint lag at the start, catch up too fast,
+/// and swing past the end by ~0.3°.
+const MOVE_ACCELERATION: f32 = 50.0;
+/// The most `--repeat` takes.
+const MOVE_REPEAT_MAX: u32 = 50;
+/// How long `move` holds at either end.
+const MOVE_HOLD: Duration = Duration::from_secs(2);
 
 fn usage() -> ExitCode {
     eprintln!(
@@ -34,7 +62,11 @@ fn usage() -> ExitCode {
          \x20 zero <left|right> <1..7>           store where the drive stands as its zero\n\
          \x20 calibrate-encoders <arm> <drive> --yes   the drive moves\n\
          \x20 calibrate-motor <arm> <drive> --yes      the drive moves, for a free shaft\n\
-         \x20 abort <left|right> <1..7>          stop the running job on that drive"
+         \x20 abort <left|right> <1..7>          stop the running job on that drive\n\
+         \x20 move <arm> <joint 1..7> <deg> [--scale s] [--speed deg/s] [--repeat n] [--log f.csv] --yes\n\
+         \x20                                    energise, move one joint there and back\n\
+         \x20 hold <arm> [seconds] [--scale s] --yes\n\
+         \x20                                    energise and hold where the arm stands (default 60 s)"
     );
     ExitCode::from(2)
 }
@@ -48,6 +80,44 @@ fn main() -> ExitCode {
         }
         addr = args.remove(i + 1);
         args.remove(i);
+    }
+    let mut log: Option<String> = None;
+    if let Some(i) = args.iter().position(|a| a == "--log") {
+        let Some(path) = args.get(i + 1).cloned() else {
+            return usage();
+        };
+        log = Some(path);
+        args.drain(i..i + 2);
+    }
+    let mut scale = 0.3f32;
+    if let Some(i) = args.iter().position(|a| a == "--scale") {
+        match args.get(i + 1).and_then(|v| v.parse::<f32>().ok()) {
+            Some(v) if (0.0..=1.0).contains(&v) => scale = v,
+            _ => return usage(),
+        }
+        args.drain(i..i + 2);
+    }
+    let mut repeat = 1u32;
+    if let Some(i) = args.iter().position(|a| a == "--repeat") {
+        match args.get(i + 1).and_then(|v| v.parse::<u32>().ok()) {
+            Some(n) if (1..=MOVE_REPEAT_MAX).contains(&n) => repeat = n,
+            _ => {
+                eprintln!("--repeat: 1 to {MOVE_REPEAT_MAX}");
+                return ExitCode::from(2);
+            }
+        }
+        args.drain(i..i + 2);
+    }
+    let mut speed = MOVE_SPEED;
+    if let Some(i) = args.iter().position(|a| a == "--speed") {
+        match args.get(i + 1).and_then(|v| v.parse::<f32>().ok()) {
+            Some(v) if v > 0.0 && v <= MOVE_SPEED_MAX => speed = v,
+            _ => {
+                eprintln!("--speed: more than 0, at most {MOVE_SPEED_MAX} deg/s");
+                return ExitCode::from(2);
+            }
+        }
+        args.drain(i..i + 2);
     }
     let yes = if let Some(i) = args.iter().position(|a| a == "--yes") {
         args.remove(i);
@@ -94,6 +164,42 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             service(&robot, arm, drive, op)
+        }
+        "move" => {
+            let (Some(arm), Some(joint), Some(degrees)) = (
+                args.get(1).and_then(|a| arm(a)),
+                args.get(2).and_then(|j| j.parse::<usize>().ok()),
+                args.get(3).and_then(|d| d.parse::<f32>().ok()),
+            ) else {
+                return usage();
+            };
+            if !(1..=7).contains(&joint) || !(degrees.abs() <= MOVE_MAX) {
+                eprintln!("move: joint 1..7, at most {MOVE_MAX} degrees");
+                return ExitCode::from(2);
+            }
+            if !yes {
+                eprintln!("move energises the arm: make sure the travel is free, then add --yes");
+                return ExitCode::from(2);
+            }
+            move_joint(&robot, arm, joint - 1, degrees, scale, speed, repeat, log.as_deref())
+        }
+        "hold" => {
+            let Some(arm) = args.get(1).and_then(|a| arm(a)) else {
+                return usage();
+            };
+            let seconds = match args.get(2).map(|s| s.parse::<f32>()) {
+                None => HOLD_SECONDS,
+                Some(Ok(s)) if s > 0.0 && s <= HOLD_SECONDS_MAX => s,
+                Some(_) => {
+                    eprintln!("hold: more than 0, at most {HOLD_SECONDS_MAX} seconds");
+                    return ExitCode::from(2);
+                }
+            };
+            if !yes {
+                eprintln!("hold energises the arm: make sure it is free, then add --yes");
+                return ExitCode::from(2);
+            }
+            hold(&robot, arm, seconds, scale)
         }
         _ => usage(),
     }
@@ -253,4 +359,249 @@ fn describe(a: &ServiceAckMsg) -> String {
         a.drive_error,
         a.position.to_degrees()
     )
+}
+
+fn move_joint(
+    robot: &Robot,
+    arm: Arm,
+    k: usize,
+    degrees: f32,
+    scale: f32,
+    speed: f32,
+    repeat: u32,
+    log: Option<&str>,
+) -> ExitCode {
+    use std::io::Write as _;
+    let mut log = match log.map(std::fs::File::create).transpose() {
+        Ok(f) => f.map(std::io::BufWriter::new),
+        Err(e) => {
+            eprintln!("log: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(f) = log.as_mut() {
+        let _ = writeln!(f, "t_s,segment,target_deg,position_deg,velocity_dps,torque_nm,robot_tick");
+    }
+    let t0 = std::time::Instant::now();
+    let mut last_tick = None;
+    let side = |s: &ruvion_protocol::RobotState| match arm {
+        Arm::Left => s.left,
+        Arm::Right => s.right,
+    };
+    if let Err(e) = robot.operate([scale; 7], Duration::from_secs(5)) {
+        eprintln!("could not operate: {e}");
+        return ExitCode::FAILURE;
+    }
+    let start = match robot.state() {
+        Ok(s) => side(&s).position,
+        Err(e) => {
+            eprintln!("{e}");
+            let _ = robot.idle(Duration::from_secs(5));
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "operating, J{} at {:.1} deg, scale {scale}: {:+.1} deg and back at {speed} deg/s, {repeat}x",
+        k + 1,
+        start[k].to_degrees(),
+        degrees
+    );
+
+    // The robot ramps the gains in over its first second; move only once they are all there.
+    std::thread::sleep(Duration::from_millis(1200));
+
+    let out = Ramp::new(degrees.to_radians(), speed.to_radians());
+    let back = Ramp::new(-degrees.to_radians(), speed.to_radians());
+    let still = Ramp::still(MOVE_HOLD);
+    let once = [(out, "out"), (still, "hold"), (back, "back"), (still, "hold")];
+    let segments = (0..repeat).flat_map(|_| once);
+    let mut target = start[k];
+    let mut ok = true;
+    'run: for (ramp, name) in segments {
+        let begin = std::time::Instant::now();
+        let from = target;
+        let mut next_print = begin;
+        let length = ramp.duration();
+        loop {
+            let elapsed = begin.elapsed().min(length);
+            let (offset, velocity) = ramp.at(elapsed.as_secs_f32());
+            target = from + offset;
+            let mut command = wire::ArmCommand {
+                target_position: start,
+                target_velocity: [0.0; 7],
+                tau_ff: [0.0; 7],
+                scale: [scale; 7],
+            };
+            command.target_position[k] = target;
+            command.target_velocity[k] = velocity;
+            robot.set_command(arm, command);
+            if let Ok(s) = robot.state() {
+                if let Some(f) = log.as_mut().filter(|_| last_tick != Some(s.tick)) {
+                    last_tick = Some(s.tick);
+                    let a = side(&s);
+                    let _ = writeln!(
+                        f,
+                        "{:.4},{name},{:.3},{:.3},{:.2},{:.4},{}",
+                        t0.elapsed().as_secs_f64(),
+                        target.to_degrees(),
+                        a.position[k].to_degrees(),
+                        a.velocity[k].to_degrees(),
+                        a.torque_act[k],
+                        s.tick
+                    );
+                }
+                if s.fault_latched {
+                    eprintln!("the robot latched a fault (bits {:#06x})", s.fault_bits);
+                    ok = false;
+                    break 'run;
+                }
+                if std::time::Instant::now() >= next_print {
+                    next_print += Duration::from_millis(250);
+                    println!(
+                        "{name:4}  target {:7.1}  is {:7.1}  [deg]",
+                        target.to_degrees(),
+                        side(&s).position[k].to_degrees()
+                    );
+                }
+            }
+            if elapsed >= length {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    match robot.idle(Duration::from_secs(5)) {
+        Ok(()) => println!("idle"),
+        Err(e) => {
+            eprintln!("going idle: {e}");
+            ok = false;
+        }
+    }
+    if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// Energises the arm where it stands and holds it there for `seconds`, printing where the
+/// operated joints are twice a second. Ctrl+C ends the stream early; the robot's watchdog then
+/// stops the arm.
+fn hold(robot: &Robot, arm: Arm, seconds: f32, scale: f32) -> ExitCode {
+    let side = |s: &ruvion_protocol::RobotState| match arm {
+        Arm::Left => s.left,
+        Arm::Right => s.right,
+    };
+    if let Err(e) = robot.operate([scale; 7], Duration::from_secs(5)) {
+        eprintln!("could not operate: {e}");
+        return ExitCode::FAILURE;
+    }
+    let start = match robot.state() {
+        Ok(s) => side(&s).position,
+        Err(e) => {
+            eprintln!("{e}");
+            let _ = robot.idle(Duration::from_secs(5));
+            return ExitCode::FAILURE;
+        }
+    };
+    let degrees = |q: &[f32; 7]| -> String {
+        q.iter().map(|x| format!("{:7.2}", x.to_degrees())).collect::<Vec<_>>().join(" ")
+    };
+    println!("holding for {seconds} s at scale {scale} (Ctrl+C ends it early)");
+    println!("target [deg] {}", degrees(&start));
+    let command = wire::ArmCommand {
+        target_position: start,
+        target_velocity: [0.0; 7],
+        tau_ff: [0.0; 7],
+        scale: [scale; 7],
+    };
+    let end = std::time::Instant::now() + Duration::from_secs_f32(seconds);
+    let mut next_print = std::time::Instant::now() + Duration::from_millis(500);
+    let mut ok = true;
+    // Written every 2 ms like `move`, rather than left to the library's heartbeat alone: a
+    // process that only sleeps lets macOS stretch its timers past the robot's 20 ms watchdog.
+    while std::time::Instant::now() < end {
+        robot.set_command(arm, command);
+        if std::time::Instant::now() >= next_print {
+            next_print += Duration::from_millis(500);
+            match robot.state() {
+                Ok(s) if s.fault_latched => {
+                    eprintln!("the robot latched a fault (bits {:#06x})", s.fault_bits);
+                    ok = false;
+                    break;
+                }
+                Ok(s) => println!("is     [deg] {}", degrees(&side(&s).position)),
+                Err(e) => eprintln!("{e}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    match robot.idle(Duration::from_secs(5)) {
+        Ok(()) => println!("idle"),
+        Err(e) => {
+            eprintln!("going idle: {e}");
+            ok = false;
+        }
+    }
+    if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// One move of `distance` at `speed` [rad, rad/s], from rest to rest: the speed rises and falls
+/// in a half-cosine at the ends and stays at `speed` in between. Or, with distance 0, standing
+/// still for a while.
+#[derive(Clone, Copy)]
+struct Ramp {
+    distance: f32,
+    speed: f32,
+    /// How long the speed takes to rise, and to fall [s].
+    ramp: f32,
+    /// How long it stays at `speed` [s].
+    cruise: f32,
+}
+
+impl Ramp {
+    fn new(distance: f32, speed: f32) -> Self {
+        let acceleration = MOVE_ACCELERATION.to_radians();
+        // The half-cosine's peak acceleration is π·v / (2·t_ramp); the ramps cover v·t_ramp of
+        // the way, so a short move gets a lower speed rather than a harder ramp.
+        let full = core::f32::consts::FRAC_PI_2 * speed / acceleration;
+        let speed = if speed * full <= distance.abs() {
+            speed
+        } else {
+            (distance.abs() * acceleration / core::f32::consts::FRAC_PI_2).sqrt()
+        };
+        let ramp = core::f32::consts::FRAC_PI_2 * speed / acceleration;
+        let cruise = (distance.abs() / speed - ramp).max(0.0);
+        Self { distance, speed, ramp, cruise }
+    }
+
+    fn still(hold: Duration) -> Self {
+        Self { distance: 0.0, speed: 0.0, ramp: 0.0, cruise: hold.as_secs_f32() }
+    }
+
+    fn duration(&self) -> Duration {
+        Duration::from_secs_f32(2.0 * self.ramp + self.cruise)
+    }
+
+    /// (how far along, at what velocity) after `t` [s], signed like the distance.
+    fn at(&self, t: f32) -> (f32, f32) {
+        if self.distance == 0.0 {
+            return (0.0, 0.0);
+        }
+        let (v, r) = (self.speed, self.ramp);
+        let pi = core::f32::consts::PI;
+        // Rising: v·(1 − cos(π·t/r))/2, which covers v·r/2 by t = r.
+        let rising = |t: f32| (v * (t / 2.0 - r / (2.0 * pi) * (pi * t / r).sin()), v * (1.0 - (pi * t / r).cos()) / 2.0);
+        let total = self.distance.abs();
+        let (along, velocity) = if t <= 0.0 {
+            (0.0, 0.0)
+        } else if t < r {
+            rising(t)
+        } else if t < r + self.cruise {
+            (v * r / 2.0 + v * (t - r), v)
+        } else if t < 2.0 * r + self.cruise {
+            // Falling is rising backwards from the end.
+            let (left, velocity) = rising(2.0 * r + self.cruise - t);
+            (total - left, velocity)
+        } else {
+            (total, 0.0)
+        };
+        (self.distance.signum() * along, self.distance.signum() * velocity)
+    }
 }
