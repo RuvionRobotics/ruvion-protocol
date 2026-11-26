@@ -262,6 +262,13 @@ fn arms(bits: u8) -> String {
 
 fn watch(robot: &Robot) -> ExitCode {
     let connected = robot.query().map(|i| i.connected).unwrap_or(3);
+    // The lowest and highest each joint has read since the start: push a joint against both of
+    // its stops by hand and they are its range.
+    let mut low = [[f32::INFINITY; 7]; 2];
+    let mut high = [[f32::NEG_INFINITY; 7]; 2];
+    let row = |q: &[f32; 7]| -> String {
+        q.iter().map(|x| format!("{:7.1}", x.to_degrees())).collect::<Vec<_>>().join(" ")
+    };
     loop {
         std::thread::sleep(Duration::from_millis(500));
         let s = match robot.state() {
@@ -271,16 +278,17 @@ fn watch(robot: &Robot) -> ExitCode {
                 continue;
             }
         };
-        for (bit, name, a) in [(1, "left ", &s.left), (2, "right", &s.right)] {
+        for (i, bit, name, a) in [(0, 1, "left ", &s.left), (1, 2, "right", &s.right)] {
             if connected & bit == 0 {
                 continue;
             }
-            let q: Vec<String> = a
-                .position
-                .iter()
-                .map(|x| format!("{:7.1}", x.to_degrees()))
-                .collect();
-            println!("{name} [deg] {}", q.join(" "));
+            for k in 0..7 {
+                low[i][k] = low[i][k].min(a.position[k]);
+                high[i][k] = high[i][k].max(a.position[k]);
+            }
+            println!("{name} is  [deg] {}", row(&a.position));
+            println!("      min [deg] {}", row(&low[i]));
+            println!("      max [deg] {}\n", row(&high[i]));
         }
     }
 }
