@@ -65,6 +65,77 @@ fn query_and_config_roundtrip() {
 }
 
 #[test]
+fn urdf_read_roundtrip() {
+    let mut buf = [0u8; wire::MAX_LEN];
+    let m = wire::UrdfReadMsg { token: 0x5552_4446, offset: 3072 };
+    let n = wire::encode_urdf_read(&m, &mut buf).unwrap();
+    assert_eq!(n, wire::URDF_READ_LEN);
+    assert_eq!(wire::parse_host(&buf[..n]), Some(HostMsg::UrdfRead(m)));
+    // Exact length, like every fixed datagram.
+    assert_eq!(wire::parse_host(&buf[..n - 1]), None);
+    // 0x04 stays retired: the same bytes under the old type are dropped.
+    buf[3] = 0x04;
+    assert_eq!(wire::parse_host(&buf[..n]), None);
+}
+
+#[test]
+fn urdf_chunks_reassemble_the_whole_urdf() {
+    // Not a multiple of the chunk size, so the last chunk is a short one.
+    let urdf: Vec<u8> = (0..2 * wire::URDF_CHUNK_MAX + 300).map(|i| (i * 7 % 251) as u8).collect();
+    let hash = wire::urdf_hash(&urdf);
+    let mut buf = [0u8; wire::MAX_LEN];
+    let mut got = Vec::new();
+    let mut chunks = 0;
+    loop {
+        let n = wire::encode_urdf_chunk(9, got.len() as u32, &urdf, hash, &mut buf).unwrap();
+        let (m, data) = wire::parse_urdf_chunk(&buf[..n]).unwrap();
+        assert_eq!((m.token, m.total_len, m.offset, m.urdf_hash), (9, urdf.len() as u32, got.len() as u32, hash));
+        if data.is_empty() {
+            break;
+        }
+        assert!(data.len() <= wire::URDF_CHUNK_MAX);
+        got.extend_from_slice(data);
+        chunks += 1;
+    }
+    assert_eq!(chunks, 3);
+    assert_eq!(got, urdf);
+    assert_eq!(wire::urdf_hash(&got), hash);
+}
+
+#[test]
+fn urdf_chunk_past_the_end_is_empty_and_bad_chunks_are_dropped() {
+    let urdf = b"<robot name=\"x\"/>";
+    let hash = wire::urdf_hash(urdf);
+    let mut buf = [0u8; wire::MAX_LEN];
+    let n = wire::encode_urdf_chunk(1, 1_000_000, urdf, hash, &mut buf).unwrap();
+    assert_eq!(n, wire::URDF_CHUNK_HEADER_LEN);
+    let (m, data) = wire::parse_urdf_chunk(&buf[..n]).unwrap();
+    assert_eq!((m.total_len, m.offset, data.len()), (urdf.len() as u32, 1_000_000, 0));
+
+    let n = wire::encode_urdf_chunk(1, 0, urdf, hash, &mut buf).unwrap();
+    // Claims more bytes than the URDF it says it is from.
+    let mut bad = buf;
+    bad[8..12].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(wire::parse_urdf_chunk(&bad[..n]), None);
+    // Too short for its own header, or not a chunk at all.
+    assert_eq!(wire::parse_urdf_chunk(&buf[..wire::URDF_CHUNK_HEADER_LEN - 1]), None);
+    let mut other = buf;
+    other[3] = wire::MSG_INFO;
+    assert_eq!(wire::parse_urdf_chunk(&other[..n]), None);
+    // A chunk is a robot→host datagram; neither parser of fixed datagrams takes it.
+    assert_eq!(wire::parse_host(&buf[..n]), None);
+    assert_eq!(wire::parse_robot(&buf[..n]), None);
+}
+
+#[test]
+fn urdf_hash_is_fnv1a() {
+    // The published FNV-1a test vectors, so a host's own copy can be checked against them.
+    assert_eq!(wire::urdf_hash(b""), 0x811c_9dc5);
+    assert_eq!(wire::urdf_hash(b"a"), 0xe40c_292c);
+    assert_eq!(wire::urdf_hash(b"foobar"), 0xbf9c_f968);
+}
+
+#[test]
 fn command_reserved_bytes_stay_zero() {
     // Bytes 8..12 carried the connection nonce before the connection model was
     // retired. They are reserved now: encode must zero them (a client that still

@@ -35,19 +35,19 @@ The protocol version is `MAJOR.MINOR`.
 
 | Version | Content |
 |---|---|
-| 1.0 | COMMAND, TELEMETRY, QUERY → INFO, SESSION_CONFIG → CONFIG_ACK; optional DRIVE_SERVICE → SERVICE_ACK (`CAP_DRIVE_SERVICE`) |
+| 1.0 | COMMAND, TELEMETRY, QUERY → INFO, SESSION_CONFIG → CONFIG_ACK; optional DRIVE_SERVICE → SERVICE_ACK (`CAP_DRIVE_SERVICE`), URDF_READ → URDF_CHUNK (`CAP_URDF_READ`) |
 
 ## 2. Transport
 
 - **UDP only, one socket**, robot port **47700**. Every message has a fixed length
-  per type, all fields little-endian. No TCP, no reliability layer, no connection.
+  per type (URDF_CHUNK alone varies, see §3), all fields little-endian. No TCP, no reliability layer, no connection.
 - **Two kinds of exchange:**
   - **Stream** — COMMAND (host → robot) and TELEMETRY (robot → host), both
     periodic and *latest wins*: a lost datagram is replaced by the next one.
     Mode changes ride in every COMMAND as `desired_mode`, events ride in every
     TELEMETRY, so nothing depends on a single datagram arriving.
   - **Request / response** — QUERY → INFO, SESSION_CONFIG → CONFIG_ACK,
-    DRIVE_SERVICE → SERVICE_ACK. Each request carries a `token` that the answer
+    DRIVE_SERVICE → SERVICE_ACK, URDF_READ → URDF_CHUNK. Each request carries a `token` that the answer
     echoes. Requests are idempotent: the **host repeats** a request until the
     answer arrives (suggested: every 50 ms). The robot answers to the sender.
 - **Rate.** The stream period is set by SESSION_CONFIG as `stream_divider`, in
@@ -76,10 +76,12 @@ Common header, 4 bytes: `magic[2] = "LG"`, `version u8` (= MAJOR = 1),
 | 0x02 QUERY | host → robot | 8 |
 | 0x03 SESSION_CONFIG | host → robot | 19 |
 | 0x05 DRIVE_SERVICE | host → robot | 12 |
+| 0x06 URDF_READ | host → robot | 12 |
 | 0x81 TELEMETRY | robot → host | 253 |
 | 0x82 INFO | robot → host | 237 |
 | 0x83 CONFIG_ACK | robot → host | 23 |
 | 0x85 SERVICE_ACK | robot → host | 20 |
+| 0x86 URDF_CHUNK | robot → host | 20 .. 1044 |
 
 0x04 / 0x84 are retired and not reassigned. Reserved bytes are sent as zero and
 ignored on receipt. Units: positions rad, velocities rad/s, torques Nm, all on
@@ -148,7 +150,7 @@ INFO:
 | 4 | token | u32, echoed |
 | 8 | protocol_minor | u8 (MAJOR is the header byte) |
 | 9 | reserved | 1 B |
-| 10 | capabilities | u16: b0 `CAP_DRIVE_SERVICE` |
+| 10 | capabilities | u16: b0 `CAP_DRIVE_SERVICE`, b1 `CAP_URDF_READ` |
 | 12 | state, state_flags | u8, u8 (as in TELEMETRY) |
 | 14 | fault_bits | u16 |
 | 16 | build_id | u32, firmware build |
@@ -275,6 +277,37 @@ Rules:
   and is not watched.
 - **ABORT** names the drive, not the token: any host can stop a job.
 - STATUS answers *none* for a drive that has no job.
+
+### URDF_READ (0x06, 12 B) → URDF_CHUNK (0x86, 20 + n B)
+
+Optional: only robots with `CAP_URDF_READ`. The robot hands out the URDF it was
+built from, byte for byte, so a host gets exactly the model the robot runs.
+Read-only and stateless like QUERY: answered in any mode, commits nothing.
+
+URDF_READ:
+
+| Offset | Field | Type |
+|---|---|---|
+| 4 | token | u32 |
+| 8 | offset | u32, where in the URDF to start |
+
+URDF_CHUNK:
+
+| Offset | Field | Type |
+|---|---|---|
+| 4 | token | u32, echoed |
+| 8 | total_len | u32, length of the whole URDF |
+| 12 | offset | u32, echoed |
+| 16 | urdf_hash | u32, FNV-1a (32 bit) of the whole URDF |
+| 20 | data | up to 1024 bytes of the URDF from `offset` |
+
+URDF_CHUNK is the only datagram whose length varies: 20 bytes plus the data.
+An `offset` at or past the end is answered with no data. The host asks from
+offset 0, then from where the data so far ends, until a chunk comes back empty,
+and checks the result against `urdf_hash`. If `total_len` or `urdf_hash` differ
+between chunks the URDF changed during the read, and the host starts over. A
+lost chunk is asked for again; `urdf_hash` also lets a host keep a cached copy
+until the robot's URDF changes.
 
 ## 4. Session
 

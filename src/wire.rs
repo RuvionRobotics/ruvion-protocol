@@ -22,10 +22,14 @@ pub const MSG_SESSION_CONFIG: u8 = 0x03;
 /// CONNECT/CONNECT_ACK and stay retired, so a leftover sender of those can
 /// never be mistaken for this.)
 pub const MSG_DRIVE_SERVICE: u8 = 0x05;
+/// Read the robot's URDF from an offset. Only on robots that report
+/// [`CAP_URDF_READ`].
+pub const MSG_URDF_READ: u8 = 0x06;
 pub const MSG_TELEMETRY: u8 = 0x81;
 pub const MSG_INFO: u8 = 0x82;
 pub const MSG_CONFIG_ACK: u8 = 0x83;
 pub const MSG_SERVICE_ACK: u8 = 0x85;
+pub const MSG_URDF_CHUNK: u8 = 0x86;
 
 pub const COMMAND_LEN: usize = 240;
 pub const QUERY_LEN: usize = 8;
@@ -35,13 +39,22 @@ pub const INFO_LEN: usize = 237;
 pub const CONFIG_ACK_LEN: usize = 23;
 pub const DRIVE_SERVICE_LEN: usize = 12;
 pub const SERVICE_ACK_LEN: usize = 20;
+pub const URDF_READ_LEN: usize = 12;
+/// A URDF_CHUNK is this header followed by up to [`URDF_CHUNK_MAX`] bytes of
+/// the URDF, so it is the one datagram whose length varies.
+pub const URDF_CHUNK_HEADER_LEN: usize = 20;
+/// The most URDF bytes one URDF_CHUNK carries. Keeps the datagram well inside
+/// one Ethernet frame, so it is never fragmented.
+pub const URDF_CHUNK_MAX: usize = 1024;
 /// Big enough for any protocol datagram (RX/TX scratch).
-pub const MAX_LEN: usize = TELEMETRY_LEN;
+pub const MAX_LEN: usize = URDF_CHUNK_HEADER_LEN + URDF_CHUNK_MAX;
 
 // INFO capability bits: what this robot implements beyond the core
 // (COMMAND / QUERY / SESSION_CONFIG / TELEMETRY, which every robot has).
 /// DRIVE_SERVICE: zero and calibrate single drives over the protocol.
 pub const CAP_DRIVE_SERVICE: u16 = 1 << 0;
+/// URDF_READ: the robot hands out the URDF it was built from.
+pub const CAP_URDF_READ: u16 = 1 << 1;
 
 // TELEMETRY state_flags bits.
 pub const FLAG_STOPPING: u8 = 1 << 0;
@@ -301,6 +314,38 @@ pub struct ServiceAckMsg {
     pub position: f32,
 }
 
+/// Asks for the robot's URDF from `offset` on. The robot answers with one
+/// URDF_CHUNK; the host walks the offsets until it has `total_len` bytes.
+/// Read-only and stateless like QUERY, so it is answered in any mode, and a lost
+/// answer is simply asked for again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UrdfReadMsg {
+    pub token: u32,
+    pub offset: u32,
+}
+
+/// The fixed part of a URDF_CHUNK. The URDF bytes it carries come alongside,
+/// from [`parse_urdf_chunk`]; they are not part of [`RobotMsg`], which holds no
+/// borrowed data.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UrdfChunkMsg {
+    pub token: u32,
+    /// The whole URDF, in bytes.
+    pub total_len: u32,
+    /// Where this chunk's bytes sit in it. At or past `total_len` the chunk
+    /// carries none.
+    pub offset: u32,
+    /// [`urdf_hash`] of the whole URDF, the same in every chunk. Lets the host
+    /// check what it put together, and keep a cached copy until the robot's
+    /// URDF changes.
+    pub urdf_hash: u32,
+}
+
+/// FNV-1a over the URDF bytes, as carried in every URDF_CHUNK.
+pub fn urdf_hash(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+}
+
 /// Any valid host→robot datagram.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HostMsg {
@@ -308,6 +353,7 @@ pub enum HostMsg {
     Query(QueryMsg),
     Config(SessionConfigMsg),
     DriveService(DriveServiceMsg),
+    UrdfRead(UrdfReadMsg),
 }
 
 /// One arm's share of a TELEMETRY.
@@ -541,8 +587,32 @@ pub fn parse_host(buf: &[u8]) -> Option<HostMsg> {
                 op: ServiceOp::from_code(buf[10])?,
             }))
         }
+        MSG_URDF_READ if buf.len() == URDF_READ_LEN => {
+            Some(HostMsg::UrdfRead(UrdfReadMsg { token: u32_at(buf, 4), offset: u32_at(buf, 8) }))
+        }
         _ => None,
     }
+}
+
+/// Parse a URDF_CHUNK into its fixed part and the URDF bytes it carries (the
+/// host's RX path). `None` unless the bytes fit both the chunk limit and the
+/// URDF they claim to be from.
+pub fn parse_urdf_chunk(buf: &[u8]) -> Option<(UrdfChunkMsg, &[u8])> {
+    if checked_type(buf)? != MSG_URDF_CHUNK || buf.len() < URDF_CHUNK_HEADER_LEN {
+        return None;
+    }
+    let data = &buf[URDF_CHUNK_HEADER_LEN..];
+    let m = UrdfChunkMsg {
+        token: u32_at(buf, 4),
+        total_len: u32_at(buf, 8),
+        offset: u32_at(buf, 12),
+        urdf_hash: u32_at(buf, 16),
+    };
+    let end = (m.offset as u64) + data.len() as u64;
+    if data.len() > URDF_CHUNK_MAX || (!data.is_empty() && end > m.total_len as u64) {
+        return None;
+    }
+    Some((m, data))
 }
 
 /// Parse a robot→host datagram (the host tool's RX path; also the round-trip tests).
@@ -627,6 +697,32 @@ pub fn encode_command(m: &CommandMsg, out: &mut [u8]) -> Option<usize> {
     put_arm_command(b, 16, &m.left);
     put_arm_command(b, 128, &m.right);
     Some(COMMAND_LEN)
+}
+
+pub fn encode_urdf_read(m: &UrdfReadMsg, out: &mut [u8]) -> Option<usize> {
+    let b = out.get_mut(..URDF_READ_LEN)?;
+    put_header(b, MSG_URDF_READ);
+    put_u32(b, 4, m.token);
+    put_u32(b, 8, m.offset);
+    Some(URDF_READ_LEN)
+}
+
+/// The robot's answer to a URDF_READ: up to [`URDF_CHUNK_MAX`] bytes of `urdf`
+/// from `offset`, none if `offset` lies at or past its end. `urdf_hash` is
+/// [`urdf_hash`]`(urdf)`, passed in so the robot computes it once rather than
+/// for every chunk.
+pub fn encode_urdf_chunk(token: u32, offset: u32, urdf: &[u8], urdf_hash: u32, out: &mut [u8]) -> Option<usize> {
+    let start = (offset as usize).min(urdf.len());
+    let data = &urdf[start..(start + URDF_CHUNK_MAX).min(urdf.len())];
+    let len = URDF_CHUNK_HEADER_LEN + data.len();
+    let b = out.get_mut(..len)?;
+    put_header(b, MSG_URDF_CHUNK);
+    put_u32(b, 4, token);
+    put_u32(b, 8, urdf.len() as u32);
+    put_u32(b, 12, offset);
+    put_u32(b, 16, urdf_hash);
+    b[URDF_CHUNK_HEADER_LEN..].copy_from_slice(data);
+    Some(len)
 }
 
 pub fn encode_query(m: &QueryMsg, out: &mut [u8]) -> Option<usize> {

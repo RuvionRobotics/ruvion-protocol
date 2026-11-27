@@ -27,7 +27,7 @@ use super::client::{CalibFail, ClientCore, Event, Reject};
 use super::session::Mode;
 use super::wire::{
     self, ArmCommand, ArmTelemetry, ConfigAckMsg, DesiredMode, DriveServiceMsg, InfoMsg, QueryMsg,
-    RobotMsg, ServiceAckMsg, ServiceOp, SessionConfigMsg, TelemetryMsg,
+    RobotMsg, ServiceAckMsg, ServiceOp, SessionConfigMsg, TelemetryMsg, UrdfChunkMsg, UrdfReadMsg,
 };
 use crate::Arm;
 
@@ -54,6 +54,10 @@ pub enum HostError {
     /// waits), so without this a caller only sees "timeout" and has nothing to
     /// act on.
     DoorwayBlocked(String),
+    /// The URDF the robot sent did not hold together: it changed while being
+    /// read, or its bytes do not match the hash the robot sent with them, or it
+    /// is not text.
+    Urdf(&'static str),
 }
 
 impl From<io::Error> for HostError {
@@ -89,6 +93,7 @@ impl core::fmt::Display for HostError {
                 Ok(())
             }
             Self::DoorwayBlocked(why) => write!(f, "timeout waiting for OPERATING — {why}"),
+            Self::Urdf(why) => write!(f, "URDF: {why}"),
             Self::FaultLatched(bits) => write!(f, "fault latched: {bits:#06x}"),
             Self::CalibFailed(why) => write!(f, "calibration failed: {why:?}"),
             Self::NoTelemetry => write!(f, "no telemetry from the robot"),
@@ -178,6 +183,8 @@ struct State {
     info: Option<InfoMsg>,
     ack: Option<ConfigAckMsg>,
     service: Option<ServiceAckMsg>,
+    /// The last URDF_CHUNK and its bytes.
+    urdf_chunk: Option<(UrdfChunkMsg, Vec<u8>)>,
     /// User-facing queue, drained by [`Robot::take_events`].
     events: VecDeque<Event>,
     /// Waiter-facing ring (indexed) — `operate`/`calibrate` scan for events
@@ -247,6 +254,7 @@ impl Robot {
                 info: None,
                 ack: None,
                 service: None,
+                urdf_chunk: None,
                 events: VecDeque::new(),
                 recent: VecDeque::new(),
                 evt_counter: 0,
@@ -273,6 +281,59 @@ impl Robot {
         };
         robot.threads.push(tx);
         Ok(robot)
+    }
+
+    /// The robot's URDF, read chunk by chunk (each token-matched and retried
+    /// like QUERY) and checked against the hash the robot sends with it.
+    /// Read-only: it can be called in any mode. Only robots that report
+    /// [`wire::CAP_URDF_READ`] answer; others let it time out.
+    pub fn urdf(&self) -> Result<String, HostError> {
+        let mut urdf = Vec::new();
+        let mut first: Option<UrdfChunkMsg> = None;
+        loop {
+            let (m, data) = self.urdf_chunk(urdf.len() as u32)?;
+            let first = *first.get_or_insert(m);
+            if (m.total_len, m.urdf_hash) != (first.total_len, first.urdf_hash) {
+                return Err(HostError::Urdf("the URDF changed while it was being read"));
+            }
+            if data.is_empty() {
+                break;
+            }
+            urdf.extend_from_slice(&data);
+        }
+        let expected = first.map_or(0, |m| m.total_len) as usize;
+        if urdf.len() != expected || first.is_some_and(|m| wire::urdf_hash(&urdf) != m.urdf_hash) {
+            return Err(HostError::Urdf("the bytes do not match the robot's hash"));
+        }
+        String::from_utf8(urdf).map_err(|_| HostError::Urdf("not UTF-8 text"))
+    }
+
+    /// One URDF_READ → URDF_CHUNK round trip.
+    fn urdf_chunk(&self, offset: u32) -> Result<(UrdfChunkMsg, Vec<u8>), HostError> {
+        for _ in 0..RETRIES {
+            let token = {
+                let mut st = self.sh.m.lock().unwrap();
+                st.core.next_token()
+            };
+            let mut buf = [0u8; wire::MAX_LEN];
+            let n = wire::encode_urdf_read(&UrdfReadMsg { token, offset }, &mut buf).unwrap();
+            self.sh.sock.send(&buf[..n])?;
+            let deadline = Instant::now() + REPLY_WINDOW;
+            let mut st = self.sh.m.lock().unwrap();
+            loop {
+                if let Some((m, data)) = &st.urdf_chunk {
+                    if m.token == token && m.offset == offset {
+                        return Ok((*m, data.clone()));
+                    }
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                st = self.sh.cv.wait_timeout(st, left).unwrap().0;
+            }
+        }
+        Err(HostError::Timeout("URDF_CHUNK"))
     }
 
     /// Fresh QUERY → INFO (token-matched, retried). Read-only: it reports the
@@ -820,7 +881,14 @@ fn rx_loop(sh: &Shared) {
             }
             Err(_) => continue,
         };
-        let Some(msg) = wire::parse_robot(&buf[..n]) else { continue };
+        let Some(msg) = wire::parse_robot(&buf[..n]) else {
+            // The one robot datagram that carries borrowed bytes, so it is parsed on its own.
+            if let Some((m, data)) = wire::parse_urdf_chunk(&buf[..n]) {
+                sh.m.lock().unwrap().urdf_chunk = Some((m, data.to_vec()));
+                sh.cv.notify_all();
+            }
+            continue;
+        };
         let mut st = sh.m.lock().unwrap();
         match msg {
             RobotMsg::Telemetry(t) => {

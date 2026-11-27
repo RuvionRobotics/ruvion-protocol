@@ -1,8 +1,9 @@
-//! A small command-line tool on the host client: ask a robot what it is, watch its joints, and
-//! zero or calibrate single drives.
+//! A small command-line tool on the host client: ask a robot what it is, read its URDF, watch its
+//! joints, and zero or calibrate single drives.
 //!
 //! ```sh
 //! cargo run --example robot -- info
+//! cargo run --example robot -- urdf robot.urdf
 //! cargo run --example robot -- watch
 //! cargo run --example robot -- status left 2
 //! cargo run --example robot -- zero left 2
@@ -57,6 +58,7 @@ fn usage() -> ExitCode {
          \n\
          commands:\n\
          \x20 info                               what the robot is and can do\n\
+         \x20 urdf [file]                        the URDF the robot runs, to the file or stdout\n\
          \x20 watch                              joint positions, twice a second\n\
          \x20 status <left|right> <1..7>         a drive and its latest job\n\
          \x20 zero <left|right> <1..7>           store where the drive stands as its zero\n\
@@ -139,6 +141,7 @@ fn main() -> ExitCode {
 
     match command.as_str() {
         "info" => info(&robot),
+        "urdf" => urdf(&robot, args.get(1).map(String::as_str)),
         "watch" => watch(&robot),
         "status" | "zero" | "calibrate-encoders" | "calibrate-motor" | "abort" => {
             let (Some(arm), Some(drive)) = (
@@ -222,14 +225,15 @@ fn info(robot: &Robot) -> ExitCode {
         }
     };
     println!("protocol      {}.{}", wire::VERSION, i.protocol_minor);
+    let named: Vec<&str> = [(wire::CAP_DRIVE_SERVICE, "drive service"), (wire::CAP_URDF_READ, "URDF read")]
+        .into_iter()
+        .filter(|&(bit, _)| i.capabilities & bit != 0)
+        .map(|(_, name)| name)
+        .collect();
     println!(
         "capabilities  {:#06x}{}",
         i.capabilities,
-        if i.capabilities & wire::CAP_DRIVE_SERVICE != 0 {
-            " (drive service)"
-        } else {
-            ""
-        }
+        if named.is_empty() { String::new() } else { format!(" ({})", named.join(", ")) }
     );
     println!(
         "state         {} (flags {:#04x}, faults {:#06x})",
@@ -248,6 +252,39 @@ fn info(robot: &Robot) -> ExitCode {
         i.watchdog_ticks,
         if i.gravity_comp != 0 { "on" } else { "off" }
     );
+    ExitCode::SUCCESS
+}
+
+/// The URDF the robot was built from, checked against its hash, to `file` or stdout.
+fn urdf(robot: &Robot, file: Option<&str>) -> ExitCode {
+    match robot.query() {
+        Ok(i) if i.capabilities & wire::CAP_URDF_READ == 0 => {
+            eprintln!("this robot does not hand out its URDF (no CAP_URDF_READ)");
+            return ExitCode::FAILURE;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let urdf = match robot.urdf() {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match file {
+        Some(path) => {
+            if let Err(e) = std::fs::write(path, &urdf) {
+                eprintln!("{path}: {e}");
+                return ExitCode::FAILURE;
+            }
+            eprintln!("{} bytes, hash {:#010x}, to {path}", urdf.len(), wire::urdf_hash(urdf.as_bytes()));
+        }
+        None => print!("{urdf}"),
+    }
     ExitCode::SUCCESS
 }
 
