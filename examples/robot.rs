@@ -4,6 +4,7 @@
 //! ```sh
 //! cargo run --example robot -- info
 //! cargo run --example robot -- urdf robot.urdf
+//! cargo run --example robot -- gravity off
 //! cargo run --example robot -- watch
 //! cargo run --example robot -- status left 2
 //! cargo run --example robot -- zero left 2
@@ -59,6 +60,7 @@ fn usage() -> ExitCode {
          commands:\n\
          \x20 info                               what the robot is and can do\n\
          \x20 urdf [file]                        the URDF the robot runs, to the file or stdout\n\
+         \x20 gravity <on|off>                   gravity compensation, until the robot restarts (Idle only)\n\
          \x20 watch                              joint positions, twice a second\n\
          \x20 status <left|right> <1..7>         a drive and its latest job\n\
          \x20 zero <left|right> <1..7>           store where the drive stands as its zero\n\
@@ -142,6 +144,11 @@ fn main() -> ExitCode {
     match command.as_str() {
         "info" => info(&robot),
         "urdf" => urdf(&robot, args.get(1).map(String::as_str)),
+        "gravity" => match args.get(1).map(String::as_str) {
+            Some("on") => gravity(&robot, true),
+            Some("off") => gravity(&robot, false),
+            _ => usage(),
+        },
         "watch" => watch(&robot),
         "status" | "zero" | "calibrate-encoders" | "calibrate-motor" | "abort" => {
             let (Some(arm), Some(drive)) = (
@@ -253,6 +260,28 @@ fn info(robot: &Robot) -> ExitCode {
         if i.gravity_comp != 0 { "on" } else { "off" }
     );
     ExitCode::SUCCESS
+}
+
+/// Gravity compensation on or off (SESSION_CONFIG). Sticky on the robot until it restarts;
+/// only taken while it is Idle. Off, the arm is held by its PD alone, and Operate needs no
+/// gravity calibration.
+fn gravity(robot: &Robot, on: bool) -> ExitCode {
+    let cfg = ruvion_protocol::host::StreamConfig {
+        gain_derate: None,
+        vel_derate: None,
+        stream_divider: 0,
+        gravity_comp: Some(on),
+    };
+    match robot.configure(cfg) {
+        Ok(ack) => {
+            println!("gravity comp {}", if ack.gravity_comp != 0 { "on" } else { "off" });
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// The URDF the robot was built from, checked against its hash, to `file` or stdout.
