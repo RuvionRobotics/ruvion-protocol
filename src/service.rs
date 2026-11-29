@@ -24,7 +24,8 @@
 
 use super::wire::{
     DriveServiceMsg, ServiceOp, SVC_ABORTED, SVC_DONE, SVC_FAILED, SVC_FAIL_HOST_SILENT, SVC_NONE,
-    SVC_REFUSED, SVC_REFUSE_BUSY, SVC_REFUSE_NOT_IDLE, SVC_REFUSE_NO_DRIVE, SVC_RUNNING,
+    SVC_REFUSED, SVC_REFUSE_BUSY, SVC_REFUSE_NOT_IDLE, SVC_REFUSE_NO_DRIVE, SVC_REFUSE_UNSUPPORTED,
+    SVC_RUNNING,
 };
 
 /// A job the firmware has to carry out (or stop).
@@ -78,6 +79,8 @@ pub struct Conditions {
     pub quiet: bool,
     /// The named drive exists on this robot and answers.
     pub drive_present: bool,
+    /// The named drive can be zeroed and calibrated over its bus.
+    pub offered: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +164,9 @@ impl ServiceDesk {
                 }
                 if !c.drive_present {
                     return (Self::refused(SVC_REFUSE_NO_DRIVE), Order::None);
+                }
+                if !c.offered {
+                    return (Self::refused(SVC_REFUSE_UNSUPPORTED), Order::None);
                 }
                 let job = Job { token: m.token, arm: m.arm, drive: m.drive, op };
                 let phase = Phase::Running { progress: 0 };

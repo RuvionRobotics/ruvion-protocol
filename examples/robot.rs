@@ -411,6 +411,7 @@ fn describe(a: &ServiceAckMsg) -> String {
                 wire::SVC_REFUSE_NOT_IDLE => "robot not idle, or a fault is latched",
                 wire::SVC_REFUSE_BUSY => "another job is running",
                 wire::SVC_REFUSE_NO_DRIVE => "no such drive, or it does not answer",
+                wire::SVC_REFUSE_UNSUPPORTED => "this drive cannot be zeroed or calibrated over its bus",
                 _ => "unknown reason",
             }
         ),

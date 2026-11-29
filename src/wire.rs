@@ -131,6 +131,10 @@ pub const SVC_REFUSE_NOT_IDLE: u8 = 1;
 pub const SVC_REFUSE_BUSY: u8 = 2;
 /// No such drive on this robot, or it does not answer.
 pub const SVC_REFUSE_NO_DRIVE: u8 = 3;
+/// The drive is there, but cannot be zeroed or calibrated over its bus (on a
+/// robot that offers drive services for some of its drives, e.g. one arm on a
+/// bus that has them and one on a bus that has not).
+pub const SVC_REFUSE_UNSUPPORTED: u8 = 4;
 
 // SERVICE_ACK reason codes, for SVC_FAILED.
 pub const SVC_FAIL_TIMEOUT: u8 = 1;

@@ -746,7 +746,7 @@ mod drive_service {
     use crate::wire::{self, DesiredMode, DriveServiceMsg, HostMsg, RobotMsg, ServiceAckMsg, ServiceOp};
     use super::{arm, feed, P};
 
-    const OK: Conditions = Conditions { quiet: true, drive_present: true };
+    const OK: Conditions = Conditions { quiet: true, drive_present: true, offered: true };
     const SILENCE: u32 = 100;
 
     fn req(token: u32, drive: u8, op: ServiceOp) -> DriveServiceMsg {
@@ -821,6 +821,8 @@ mod drive_service {
         assert_eq!((r.status, r.reason), (wire::SVC_REFUSED, wire::SVC_REFUSE_NOT_IDLE));
         let (r, _) = d.on_request(&req(1, 6, ServiceOp::Zero), Conditions { drive_present: false, ..OK }, 0);
         assert_eq!((r.status, r.reason), (wire::SVC_REFUSED, wire::SVC_REFUSE_NO_DRIVE));
+        let (r, _) = d.on_request(&req(1, 6, ServiceOp::Zero), Conditions { offered: false, ..OK }, 0);
+        assert_eq!((r.status, r.reason), (wire::SVC_REFUSED, wire::SVC_REFUSE_UNSUPPORTED));
         assert!(!d.busy(), "a refusal starts nothing");
 
         assert!(matches!(d.on_request(&req(2, 6, ServiceOp::CalibrateEncoders), OK, 0).1, Order::Start(_)));

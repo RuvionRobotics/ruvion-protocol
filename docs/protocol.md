@@ -256,7 +256,9 @@ SERVICE_ACK:
 | 16 | position | f32, the drive's reading (rad, output side, within half a turn of its zero) |
 
 `reason` for *refused*: 1 robot not Idle or a fault is latched, 2 busy (another job
-is running), 3 no such drive or it does not answer. For *failed*: 1 timeout,
+is running), 3 no such drive or it does not answer, 4 the drive cannot be zeroed or
+calibrated over its bus (a robot may offer the services for some drives only, e.g.
+one arm's). For *failed*: 1 timeout,
 2 drive fault (code in `drive_error`), 3 not stored (after ZERO the drive does not
 read ~0; after a calibration the drive rejected it on its re-check), 4 the host
 went silent, 5 the drive is uncalibrated (ZERO needs a calibrated drive).
