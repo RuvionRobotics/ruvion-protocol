@@ -14,6 +14,7 @@
 //! cargo run --example robot -- move left 5 20 --yes
 //! cargo run --example robot -- move left 6 -10 --scale 0.5 --yes
 //! cargo run --example robot -- hold left 60 --scale 0.5 --yes
+//! cargo run --example robot -- calibrate-gravity --yes
 //! ```
 //!
 //! `--addr <ip>` talks to another robot than `192.168.10.10`. Calibrations move the drive and
@@ -24,6 +25,11 @@
 //! from there at [`MOVE_SPEED`] (or `--speed`), holds, takes it back, and returns to Idle.
 //! Every joint gets the stiffness scale `--scale` (default 0.3); the robot decides which joints
 //! it actually energises. Ctrl+C stops the stream, and the robot's watchdog stops the arm.
+//!
+//! `calibrate-gravity` runs the robot's own gravity calibration: the robot takes the arm
+//! through its planned poses on its own, measures what holds it in each, fits the gravity model
+//! and stores it. It can take a quarter of an hour. Ctrl+C stops the stream, the robot's
+//! watchdog stops the run, and nothing is stored.
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -52,6 +58,8 @@ const MOVE_ACCELERATION: f32 = 50.0;
 const MOVE_REPEAT_MAX: u32 = 50;
 /// How long `move` holds at either end.
 const MOVE_HOLD: Duration = Duration::from_secs(2);
+/// The longest a gravity calibration may take before this gives up on it.
+const CALIBRATE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 fn usage() -> ExitCode {
     eprintln!(
@@ -70,7 +78,8 @@ fn usage() -> ExitCode {
          \x20 move <arm> <joint 1..7> <deg> [--scale s] [--speed deg/s] [--repeat n] [--log f.csv] --yes\n\
          \x20                                    energise, move one joint there and back\n\
          \x20 hold <arm> [seconds] [--scale s] --yes\n\
-         \x20                                    energise and hold where the arm stands (default 60 s)"
+         \x20                                    energise and hold where the arm stands (default 60 s)\n\
+         \x20 calibrate-gravity --yes            the robot's gravity calibration: the arm moves through its range"
     );
     ExitCode::from(2)
 }
@@ -133,6 +142,10 @@ fn main() -> ExitCode {
         return usage();
     };
 
+    // This thread writes the commands of `move`, `hold` and `calibrate-gravity`, every 2 ms: on time.
+    if !ruvion_protocol::prefer_periodic_thread(Duration::from_millis(2)) {
+        eprintln!("note: the OS did not raise this thread's priority; the stream may be late at times");
+    }
     let robot = match Robot::connect(&addr) {
         Ok(r) => r,
         Err(e) => {
@@ -211,6 +224,13 @@ fn main() -> ExitCode {
             }
             hold(&robot, arm, seconds, scale)
         }
+        "calibrate-gravity" => {
+            if !yes {
+                eprintln!("the gravity calibration moves the arm through its whole range: make sure it is free, then add --yes");
+                return ExitCode::from(2);
+            }
+            calibrate_gravity(&robot)
+        }
         _ => usage(),
     }
 }
@@ -253,10 +273,11 @@ fn info(robot: &Robot) -> ExitCode {
     println!("arms          {}", arms(i.connected));
     println!("calibrated    {}", arms(i.calib_present));
     println!(
-        "stream        {} Hz (divider {}), watchdog {} ticks, gravity comp {}",
+        "stream        {} Hz (divider {}), holds after {} ms, stops after {} ms without a command, gravity comp {}",
         2000 / u32::from(i.stream_divider.max(1)),
         i.stream_divider,
-        i.watchdog_ticks,
+        f32::from(i.hold_ticks) / 2.0,
+        f32::from(i.watchdog_ticks) / 2.0,
         if i.gravity_comp != 0 { "on" } else { "off" }
     );
     ExitCode::SUCCESS
@@ -601,7 +622,15 @@ fn hold(robot: &Robot, arm: Arm, seconds: f32, scale: f32) -> ExitCode {
                     ok = false;
                     break;
                 }
-                Ok(s) => println!("is     [deg] {}", degrees(&side(&s).position)),
+                Ok(s) => {
+                    let (gap, call) = robot.take_send_timing();
+                    println!(
+                        "is     [deg] {}   (sends at most {:.1} ms apart, send() at most {:.1} ms)",
+                        degrees(&side(&s).position),
+                        gap.as_secs_f64() * 1e3,
+                        call.as_secs_f64() * 1e3
+                    )
+                }
                 Err(e) => eprintln!("{e}"),
             }
         }
@@ -615,6 +644,65 @@ fn hold(robot: &Robot, arm: Arm, seconds: f32, scale: f32) -> ExitCode {
         }
     }
     if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn calibrate_gravity(robot: &Robot) -> ExitCode {
+    let started = std::time::Instant::now();
+    let begin = match robot.calibrate_begin(started + Duration::from_secs(10)) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("could not start: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("gravity calibration asked for -- the arm moves through its range (Ctrl+C stops it, nothing is stored)");
+    // The robot runs the calibration itself and ignores what is commanded; the command is only
+    // written to keep the stream punctual (see `hold`).
+    let keep_alive = wire::ArmCommand {
+        target_position: [0.0; 7],
+        target_velocity: [0.0; 7],
+        tau_ff: [0.0; 7],
+        scale: [0.0; 7],
+    };
+    let mut next_print = started;
+    let outcome = loop {
+        if let Some(r) = robot.calibrate_poll(begin, Duration::ZERO) {
+            break r;
+        }
+        if started.elapsed() > CALIBRATE_TIMEOUT {
+            break Err(ruvion_protocol::HostError::Timeout("the calibration to end"));
+        }
+        robot.set_command(Arm::Left, keep_alive);
+        robot.set_command(Arm::Right, keep_alive);
+        if std::time::Instant::now() >= next_print {
+            next_print += Duration::from_secs(2);
+            let (gap, call) = robot.take_send_timing();
+            match robot.state() {
+                Ok(s) => println!(
+                    "{:5.0} s  {:?}  {:3} %   (sends at most {:.1} ms apart, send() at most {:.1} ms)",
+                    started.elapsed().as_secs_f32(),
+                    s.mode,
+                    s.calib_progress,
+                    gap.as_secs_f64() * 1e3,
+                    call.as_secs_f64() * 1e3
+                ),
+                Err(e) => eprintln!("{e}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    robot.calibrate_end();
+    match outcome {
+        Ok(()) => {
+            println!("{:5.0} s  Idle  100 %", started.elapsed().as_secs_f32());
+            println!("done after {:.0} s: the robot stored its gravity calibration", started.elapsed().as_secs_f32());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("calibration ended without a result: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// One move of `distance` at `speed` [rad, rad/s], from rest to rest: the speed rises and falls

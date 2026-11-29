@@ -165,6 +165,10 @@ struct State {
     /// When a COMMAND last went on the wire (either path). The HEARTBEAT gates on
     /// this — a recent write (or heartbeat) suppresses it, so it only fills gaps.
     last_send: Instant,
+    /// Diagnostics, the largest since [`Robot::take_send_timing`]: between two
+    /// COMMANDs going out, and one socket `send` call taking.
+    send_gap_max: Duration,
+    send_call_max: Duration,
     /// When a WRITE last went on the wire. The send-on-write flood cap gates on
     /// THIS, not `last_send`, so a heartbeat firing just before a write can never
     /// trip the cap — the write→send delay stays ~0 regardless of how the caller's
@@ -245,6 +249,8 @@ impl Robot {
                 core: ClientCore::new(seed),
                 send_log: [(u32::MAX, Instant::now()); SEND_LOG],
                 last_send: Instant::now(),
+                send_gap_max: Duration::ZERO,
+                send_call_max: Duration::ZERO,
                 last_write_send: Instant::now(),
                 last_write: None,
                 write_send: None,
@@ -455,6 +461,18 @@ impl Robot {
     }
 
     /// Drain the event queue (deduplicated, in arrival order).
+    /// The stream's own timing since the last call: the longest gap between two
+    /// COMMANDs this host put out, and the longest a socket `send` took. Set
+    /// against the robot's view of the gaps, it tells a late host from a slow
+    /// path (adapter, network).
+    pub fn take_send_timing(&self) -> (Duration, Duration) {
+        let mut st = self.sh.m.lock().unwrap();
+        let t = (st.send_gap_max, st.send_call_max);
+        st.send_gap_max = Duration::ZERO;
+        st.send_call_max = Duration::ZERO;
+        t
+    }
+
     pub fn take_events(&self) -> Vec<Event> {
         let mut st = self.sh.m.lock().unwrap();
         st.events.drain(..).collect()
@@ -787,6 +805,8 @@ fn send_command(sh: &Shared, is_write: bool) {
         let now = Instant::now();
         let c = st.core.command();
         st.send_log[c.seq as usize % SEND_LOG] = (c.seq, now);
+        let gap = now.saturating_duration_since(st.last_send);
+        st.send_gap_max = st.send_gap_max.max(gap);
         st.last_send = now;
         if is_write {
             st.last_write_send = now;
@@ -800,7 +820,11 @@ fn send_command(sh: &Shared, is_write: bool) {
     };
     let mut buf = [0u8; wire::MAX_LEN];
     if let Some(n) = wire::encode_command(&cmd, &mut buf) {
+        let t = Instant::now();
         let _ = sh.sock.send(&buf[..n]);
+        let took = t.elapsed();
+        let mut st = sh.m.lock().unwrap();
+        st.send_call_max = st.send_call_max.max(took);
     }
 }
 
@@ -834,6 +858,128 @@ fn maybe_send(sh: &Shared, min_gap: Duration) {
 /// place: the TX wait is one of the two dominant terms in the loop delay (the
 /// other is the telemetry period — both scale with the stream rate).
 const TX_SPIN: Duration = Duration::from_micros(150);
+/// The spin's floor and ceiling, and what it keeps above the latest wake-ups
+/// (the TX loop learns how late the OS wakes it and spins that much longer).
+const TX_SPIN_SLACK: Duration = Duration::from_micros(50);
+const TX_SPIN_MAX: Duration = Duration::from_micros(400);
+
+/// Ask the OS to wake the calling thread on time: the stream's threads, and a
+/// caller that writes commands at the stream rate (send-on-write sends from its
+/// thread). Returns whether the OS granted it.
+///
+/// - **macOS**: the user-interactive QoS class. At the default class macOS
+///   coalesces timers, and a sleeping sender woke 10-18 ms late, up to 50 ms
+///   (tiro_v2, 2026-11-28, the robot's own side never pausing past 1.4 ms).
+/// - **Linux**: the real-time `SCHED_FIFO` policy at [`RT_PRIORITY`], which a
+///   process gets with `CAP_SYS_NICE` or an `rtprio` limit
+///   (`/etc/security/limits.conf`); without either the thread stays as it was
+///   and this returns `false`.
+/// - Elsewhere: nothing, `false`.
+pub fn prefer_punctual_thread() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        /// `QOS_CLASS_USER_INTERACTIVE` from `<sys/qos.h>`.
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        // SAFETY: plain libc call on the current thread; it only changes its scheduling class.
+        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0 }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct SchedParam {
+            sched_priority: i32,
+        }
+        unsafe extern "C" {
+            fn pthread_self() -> usize;
+            fn pthread_setschedparam(thread: usize, policy: i32, param: *const SchedParam) -> i32;
+        }
+        /// `SCHED_FIFO` from `<sched.h>`.
+        const SCHED_FIFO: i32 = 1;
+        let param = SchedParam { sched_priority: RT_PRIORITY };
+        // SAFETY: plain libc calls on the current thread; they only change its scheduling.
+        unsafe { pthread_setschedparam(pthread_self(), SCHED_FIFO, &param) == 0 }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Like [`prefer_punctual_thread`], for a thread that runs every `period` (a
+/// stream, a control loop writing commands): on macOS a time-constraint
+/// (real-time) thread, what audio threads are — the kernel wakes it within
+/// microseconds of its deadline, where the QoS class alone left wake-ups late by
+/// up to 7 ms on a laptop on battery. It needs no rights. Elsewhere as
+/// [`prefer_punctual_thread`].
+///
+/// The thread is to use at most [`PERIODIC_COMPUTATION`] of each period (the
+/// sender's spin included); one that keeps using more is put back among the
+/// ordinary threads by macOS.
+pub fn prefer_periodic_thread(period: Duration) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct MachTimebaseInfo {
+            numer: u32,
+            denom: u32,
+        }
+        #[repr(C)]
+        struct TimeConstraintPolicy {
+            period: u32,
+            computation: u32,
+            constraint: u32,
+            preemptible: i32,
+        }
+        unsafe extern "C" {
+            fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+            fn pthread_self() -> usize;
+            fn pthread_mach_thread_np(thread: usize) -> u32;
+            fn thread_policy_set(thread: u32, flavor: u32, policy: *const TimeConstraintPolicy, count: u32) -> i32;
+        }
+        /// `THREAD_TIME_CONSTRAINT_POLICY` and its count (in `integer_t`s) from `<mach/thread_policy.h>`.
+        const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+        const THREAD_TIME_CONSTRAINT_POLICY_COUNT: u32 = 4;
+        let mut tb = MachTimebaseInfo { numer: 0, denom: 0 };
+        // SAFETY: fills the struct; no other effect.
+        if unsafe { mach_timebase_info(&mut tb) } != 0 || tb.numer == 0 {
+            return prefer_punctual_thread();
+        }
+        // Mach absolute time units from nanoseconds.
+        let abs = |d: Duration| (d.as_nanos() as u64 * u64::from(tb.denom) / u64::from(tb.numer)).min(u64::from(u32::MAX)) as u32;
+        let constraint = period.min(PERIODIC_CONSTRAINT);
+        let policy = TimeConstraintPolicy {
+            period: abs(period),
+            computation: abs(PERIODIC_COMPUTATION.min(constraint)),
+            constraint: abs(constraint),
+            preemptible: 1,
+        };
+        // SAFETY: sets the scheduling policy of the current thread from a filled struct.
+        let ok = unsafe {
+            thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, &policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT)
+        } == 0;
+        ok || prefer_punctual_thread()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = period;
+        prefer_punctual_thread()
+    }
+}
+
+/// What a [`prefer_periodic_thread`] thread may use of each period, and by when
+/// in the period it must have had it.
+pub const PERIODIC_COMPUTATION: Duration = Duration::from_micros(500);
+pub const PERIODIC_CONSTRAINT: Duration = Duration::from_millis(1);
+
+/// The `SCHED_FIFO` priority [`prefer_punctual_thread`] asks for on Linux: above
+/// ordinary real-time work, below the kernel's own threaded interrupts (50) is not
+/// the aim — the stream must not wait for a busy NIC interrupt thread either, so
+/// it sits just above them.
+pub const RT_PRIORITY: i32 = 60;
+
 
 /// TX: the watchdog feed — a COMMAND every stream period, forever. Re-paces
 /// itself when `configure` changes the rate.
@@ -848,9 +994,19 @@ const TX_SPIN: Duration = Duration::from_micros(150);
 /// period and the heartbeat resumes within ~1.75 periods worst case (one skip,
 /// then a guaranteed fire) — inside the ≥2-period watchdog, so the feed holds.
 fn tx_loop(sh: &Shared) {
+    prefer_punctual_thread();
+    let mut periodic: Option<Duration> = None;
+    let mut spin = TX_SPIN;
+    let mut late_max = Duration::ZERO;
     let mut next = Instant::now();
     while sh.running.load(Ordering::Relaxed) {
         let period = Duration::from_micros(u64::from(sh.period_us.load(Ordering::Relaxed)));
+        if periodic != Some(period) {
+            // Tell the scheduler the rhythm (macOS: a time-constraint thread). Again
+            // whenever `configure` changes the rate.
+            prefer_periodic_thread(period);
+            periodic = Some(period);
+        }
         maybe_send(sh, period * 3 / 4);
         next += period;
         let now = Instant::now();
@@ -859,8 +1015,14 @@ fn tx_loop(sh: &Shared) {
             continue;
         }
         let wait = next - now;
-        if wait > TX_SPIN {
-            std::thread::sleep(wait - TX_SPIN);
+        if wait > spin {
+            let wake = next - spin;
+            std::thread::sleep(wait - spin);
+            // How late the OS woke us, a slowly forgetting maximum: the spin
+            // covers it, so a late wake-up still sends on time.
+            let late = Instant::now().saturating_duration_since(wake);
+            late_max = late.max(late_max.mul_f32(0.995));
+            spin = (late_max + TX_SPIN_SLACK).clamp(TX_SPIN, TX_SPIN_MAX);
         }
         while Instant::now() < next {
             core::hint::spin_loop();
@@ -870,6 +1032,7 @@ fn tx_loop(sh: &Shared) {
 
 /// RX: drain datagrams into the state slots; every decision is ClientCore's.
 fn rx_loop(sh: &Shared) {
+    prefer_punctual_thread();
     let mut buf = [0u8; 2048];
     while sh.running.load(Ordering::Relaxed) {
         let n = match sh.sock.recv(&mut buf) {

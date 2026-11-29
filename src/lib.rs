@@ -44,7 +44,10 @@ pub mod wire;
 pub use client::{CalibFail, ClientCore, Event, Reject};
 pub use config::SessionConfig;
 #[cfg(feature = "std")]
-pub use host::{HostError, Robot, RobotState, StreamConfig};
+pub use host::{
+    prefer_periodic_thread, prefer_punctual_thread, HostError, Robot, RobotState, StreamConfig, PERIODIC_COMPUTATION,
+    PERIODIC_CONSTRAINT, RT_PRIORITY,
+};
 pub use service::ServiceDesk;
 pub use session::{Action, Mode, Session, SessionParams, TickStatus};
 
