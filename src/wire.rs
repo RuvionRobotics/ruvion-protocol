@@ -61,6 +61,8 @@ pub const FLAG_STOPPING: u8 = 1 << 0;
 pub const FLAG_FAULT_LATCHED: u8 = 1 << 1;
 pub const FLAG_CALIB_PRESENT: u8 = 1 << 2;
 pub const FLAG_BUS_HEALTHY: u8 = 1 << 3;
+/// Operating, but the stream is in a gap: the arm stopped following and holds.
+pub const FLAG_HOLDING: u8 = 1 << 4;
 // b4 is FREE (it carried the retired stiffness governor's `gain_governed`).
 
 // Fault-cause bits (TELEMETRY/INFO `fault_bits`; latched until acknowledged).
@@ -416,6 +418,8 @@ pub struct InfoMsg {
     /// Connected arms, bit 0 = left, bit 1 = right (same encoding for `calib_present`).
     pub connected: u8,
     pub calib_present: u8,
+    /// Ticks without a command after which the arm stops following and holds.
+    pub hold_ticks: u16,
     pub tau_limit: [f32; 7],
     pub v_max: [f32; 7],
     pub a_max: [f32; 7],
@@ -425,8 +429,9 @@ pub struct InfoMsg {
     pub pos_hi: [f32; 7],
     pub gain_derate: f32,
     pub vel_derate: f32,
-    /// Session-effective stream divider (2 kHz ticks per message; rate = 2000/divider Hz)
-    /// and watchdog [control ticks].
+    /// Session-effective stream divider (2 kHz ticks per message; rate = 2000/divider Hz),
+    /// and the motion watchdog: ticks without a command after which the host counts
+    /// as gone, the arm is stopped and a fault latched.
     pub stream_divider: u16,
     pub watchdog_ticks: u16,
     /// Gravity compensation in force: 1 = ON (default), 0 = OFF (pure torque mode).
@@ -648,6 +653,7 @@ pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
             model_hash: u32_at(buf, 20),
             connected: buf[24],
             calib_present: buf[25],
+            hold_ticks: u16_at(buf, 26),
             tau_limit: f32x7_at(buf, 28)?,
             v_max: f32x7_at(buf, 56)?,
             a_max: f32x7_at(buf, 84)?,
@@ -781,6 +787,7 @@ pub fn encode_info(m: &InfoMsg, out: &mut [u8]) -> Option<usize> {
     put_u32(b, 20, m.model_hash);
     b[24] = m.connected;
     b[25] = m.calib_present;
+    put_u16(b, 26, m.hold_ticks);
     put_f32x7(b, 28, &m.tau_limit);
     put_f32x7(b, 56, &m.v_max);
     put_f32x7(b, 84, &m.a_max);

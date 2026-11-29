@@ -118,7 +118,7 @@ f32 (28 B each).
 |---|---|---|
 | 4 | tick | u32, the robot's 2 kHz clock |
 | 8 | state | u8: 0 Idle, 1 Operating, 2 Calibrating |
-| 9 | state_flags | u8: b0 stopping, b1 fault latched, b2 calibration present, b3 bus healthy |
+| 9 | state_flags | u8: b0 stopping, b1 fault latched, b2 calibration present, b3 bus healthy, b4 holding (a gap in the stream, see the motion watchdog) |
 | 10 | fault_bits | u16, see §5 |
 | 12 | last_cmd_seq | u32, the last accepted COMMAND (the host measures its round trip from it) |
 | 16 | cmd_age_ticks | u16, ticks since that COMMAND |
@@ -157,7 +157,7 @@ INFO:
 | 20 | model_hash | u32, hash of the robot model (lets a host check it has the right one) |
 | 24 | connected | u8: b0 left, b1 right |
 | 25 | calib_present | u8: b0 left, b1 right |
-| 26 | reserved | 2 B |
+| 26 | hold_ticks | u16, 2 kHz ticks without a COMMAND after which the arm holds |
 | 28 | tau_limit[7] | f32 |
 | 56 | v_max[7] | f32, session-effective |
 | 84 | a_max[7] | f32 |
@@ -168,7 +168,7 @@ INFO:
 | 224 | gain_derate | f32 |
 | 228 | vel_derate | f32 |
 | 232 | stream_divider | u16 |
-| 234 | watchdog_ticks | u16, the motion watchdog in 2 kHz ticks |
+| 234 | watchdog_ticks | u16, 2 kHz ticks without a COMMAND after which the arm is stopped (the motion watchdog) |
 | 236 | gravity_comp | u8: 1 on, 0 off |
 
 The limits are per joint of one arm (both arms of a robot share them).
@@ -351,9 +351,20 @@ every joint is below 0.05 rad/s, or for at most 2 s, then quick-stops to IDLE.
 It is one-way: switching back to Operate does not cancel it; the host comes back
 through the doorway.
 
-**Motion watchdog.** While energised, a stream gap longer than the watchdog
-(`watchdog_ticks` in INFO) stops the arm at once and **latches a fault**
-(`FAULT_WATCHDOG`). The robot sets the watchdog relative to the stream rate.
+**Gaps and the motion watchdog.** Two stages, both the robot's, both in INFO:
+
+- A gap longer than `hold_ticks` (5 stream periods: 20 ms at 250 Hz): the arm
+  stops following. Its references brake to a standstill within their limits, any
+  τ_ff fades out, and it holds there with the commanded gains and gravity
+  compensation (`state_flags` b4). Nothing is latched and the mode stays: the
+  next COMMAND carries on from the held pose. A host that stutters makes the arm
+  pause, nothing more.
+- No COMMAND for `watchdog_ticks` (300 ms on the Legatus, whatever the rate): the
+  host counts as gone. The arm is stopped at once and a fault is **latched**
+  (`FAULT_WATCHDOG`); the stream falls back to Idle and must come back through
+  the doorway.
+
+While CALIBRATING the robot runs on its own, so only the second stage applies.
 
 **Fault latch.** Set by a bus, drive, sensor or flash fault and by the watchdog.
 While latched, nothing energises. It clears when the cause is gone **and** the host
@@ -362,6 +373,10 @@ streams `desired = Idle` — the host's acknowledgement that it saw the fault.
 **CALIBRATING** runs the robot's own model calibration (gravity and friction) and
 applies the result (CALIB_DONE). A successful run happens once per power cycle;
 another attempt is refused with CALIB_FAILED(6). An aborted run can be retried.
+However a run ends (done, failed, the stream lost), the robot leaves Idle again
+only after the host has streamed `desired = Idle`: a host that is still asking
+for Calibrate when the run ends — it learns of the end from the event — does not
+start another run, and CALIB_DONE / CALIB_FAILED stays the latest event.
 This is unrelated to DRIVE_SERVICE, which calibrates a drive's encoders.
 
 ## 5. Codes

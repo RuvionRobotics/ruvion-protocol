@@ -198,6 +198,7 @@ fn telemetry_info_ack_roundtrip() {
         vel_derate: 1.0,
         stream_divider: 8,
         watchdog_ticks: 40,
+        hold_ticks: 40,
         gravity_comp: 0,
     };
     let n = wire::encode_info(&i, &mut buf).unwrap();
@@ -254,6 +255,7 @@ fn parser_drops_malformed_datagrams() {
 
 const P: SessionParams = SessionParams {
     watchdog_steps: 4,
+    liveness_steps: 12,
     stable_steps: 10,
     stop_timeout_steps: 20,
     stop_velocity: 0.05,
@@ -419,15 +421,36 @@ fn unstable_stream_never_energises() {
 }
 
 #[test]
+fn a_gap_in_the_stream_holds_and_the_stream_carries_on() {
+    // Operating, the host stutters: a gap past the stale threshold but short of
+    // the liveness. The arm holds (no quick-stop, no fault, the mode stays), the
+    // flag says so, and the next command carries on — no re-qualification.
+    let (mut s, mut seq) = operating();
+    for gap in [P.watchdog_steps, P.liveness_steps - 2] {
+        for _ in 0..gap {
+            assert_eq!(s.tick(&TickStatus::NOMINAL), Action::None);
+        }
+        assert_eq!(s.mode(), Mode::Operating);
+        assert!(s.holding(), "gap of {gap}: holding");
+        assert_ne!(s.state_flags(true, true) & wire::FLAG_HOLDING, 0);
+        assert!(!s.fault_latched());
+        assert_eq!(feed(&mut s, &mut seq, DesiredMode::Operate, &TickStatus::NOMINAL), Action::None);
+        assert_eq!(s.mode(), Mode::Operating);
+        assert!(!s.holding(), "a command ends the hold");
+        assert_eq!(s.state_flags(true, true) & wire::FLAG_HOLDING, 0);
+    }
+}
+
+#[test]
 fn watchdog_trips_to_quickstop_and_latches_like_a_fault() {
     let (mut s, _) = operating();
-    // Silence: the command age (1 after the entering feed) reaches the watchdog
-    // threshold on the 3rd silent tick → exactly ONE QuickStop edge, no repeat.
-    let mut actions = [Action::None; 8];
+    // Silence: the command age (1 after the entering feed) reaches the liveness
+    // threshold on the (liveness-1)th silent tick → exactly ONE QuickStop edge.
+    let mut actions = [Action::None; 16];
     for a in actions.iter_mut() {
         *a = s.tick(&TickStatus::NOMINAL);
     }
-    assert_eq!(actions[2], Action::QuickStop, "trip at the watchdog boundary");
+    assert_eq!(actions[P.liveness_steps as usize - 2], Action::QuickStop, "trip at the liveness boundary");
     assert_eq!(actions.iter().filter(|a| **a == Action::QuickStop).count(), 1);
     assert_eq!(s.mode(), Mode::Idle);
     let (_, code, _) = s.event();
@@ -565,6 +588,22 @@ fn calibration_runs_completes_and_aborts() {
     assert_eq!(s.mode(), Mode::Idle);
     let (_, code, _) = s.event();
     assert_eq!(code, wire::EVT_CALIB_DONE);
+    // The host has not seen the event yet and keeps streaming Calibrate: nothing
+    // starts again, and CALIB_DONE stays the latest event until it streams Idle.
+    for _ in 0..P.stable_steps * 3 {
+        assert_eq!(feed(&mut s, &mut seq, DesiredMode::Calibrate, &no_calib), Action::None);
+    }
+    assert_eq!((s.mode(), s.event().1), (Mode::Idle, wire::EVT_CALIB_DONE));
+    // Through Idle, a new run can be asked for.
+    arm(&mut s, &mut seq);
+    let mut again = false;
+    for _ in 0..P.stable_steps + 2 {
+        if feed(&mut s, &mut seq, DesiredMode::Calibrate, &no_calib) == Action::BeginCalibration {
+            again = true;
+            break;
+        }
+    }
+    assert!(again, "after Idle a calibration can be asked for again");
 
     // Stream abort: silence during CALIBRATING → quick-stop + CALIB_FAILED(stream).
     let mut s = Session::new(P);
@@ -574,8 +613,13 @@ fn calibration_runs_completes_and_aborts() {
         feed(&mut s, &mut seq, DesiredMode::Calibrate, &no_calib);
     }
     assert_eq!(s.mode(), Mode::Calibrating);
+    // A gap shorter than the liveness changes nothing: the robot runs it on its own.
+    for _ in 0..P.liveness_steps - 2 {
+        assert_eq!(s.tick(&no_calib), Action::None);
+    }
+    assert_eq!(s.mode(), Mode::Calibrating);
     let mut tripped = false;
-    for _ in 0..P.watchdog_steps + 1 {
+    for _ in 0..P.liveness_steps + 1 {
         if s.tick(&no_calib) == Action::QuickStop {
             tripped = true;
         }
@@ -584,6 +628,11 @@ fn calibration_runs_completes_and_aborts() {
     assert_eq!(s.mode(), Mode::Idle);
     let (_, code, detail) = s.event();
     assert_eq!((code, detail), (wire::EVT_CALIB_FAILED, wire::CALIB_FAIL_STREAM));
+    // A stream that comes back still asking for Calibrate does not restart the run.
+    for _ in 0..P.stable_steps * 3 {
+        assert_eq!(feed(&mut s, &mut seq, DesiredMode::Calibrate, &no_calib), Action::None);
+    }
+    assert_eq!(s.mode(), Mode::Idle);
 }
 
 #[test]
@@ -599,10 +648,10 @@ fn seq_latest_wins_with_wrap_and_restart() {
     assert!(s.on_command(&cmd(u32::MAX - 1, DesiredMode::Idle)));
     assert!(s.on_command(&cmd(2, DesiredMode::Idle)));
 
-    // Restart: after a stale trip the tracking resets, seq 0 locks in.
+    // Restart: once the host counts as gone the tracking resets, seq 0 locks in.
     let mut s = Session::new(P);
     assert!(s.on_command(&cmd(1_000_000, DesiredMode::Idle)));
-    for _ in 0..P.watchdog_steps + 1 {
+    for _ in 0..P.liveness_steps + 1 {
         s.tick(&TickStatus::NOMINAL);
     }
     assert!(s.on_command(&cmd(0, DesiredMode::Idle)));

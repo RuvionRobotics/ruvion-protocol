@@ -15,16 +15,26 @@ use super::wire::{
     CommandMsg, DesiredMode, CALIB_FAIL_ABORTED, CALIB_FAIL_STREAM, EVT_CALIB_DONE,
     EVT_CALIB_FAILED, EVT_FAULT_CLEARED, EVT_FAULT_LATCHED, EVT_NONE, EVT_OPERATE_REJECTED,
     EVT_WATCHDOG_TRIPPED, FAULT_WATCHDOG, FLAG_BUS_HEALTHY, FLAG_CALIB_PRESENT, FLAG_FAULT_LATCHED,
-    FLAG_STOPPING, REJ_BUS, REJ_FAULT_LATCHED, REJ_NO_CALIB, REJ_SERVICE,
+    FLAG_HOLDING, FLAG_STOPPING, REJ_BUS, REJ_FAULT_LATCHED, REJ_NO_CALIB, REJ_SERVICE,
 };
 
 /// Session timing/thresholds, in control ticks (2 kHz on the robot).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SessionParams {
-    /// Stale threshold — mirrors `SafetyConfig::watchdog_steps` (URDF: 40 = 20 ms).
-    /// The MOTION watchdog: a stream stall past this quick-stops the arm (the
-    /// stream falls back to Idle and must re-qualify). Fast, for safety only.
+    /// Stale threshold — mirrors `SafetyConfig::watchdog_steps` (5 stream
+    /// periods; 40 = 20 ms at 250 Hz). Past it the arm stops following: the
+    /// controller brakes its references to a standstill and holds there, and
+    /// fades any feedforward out. Nothing is latched, the mode stays; the next
+    /// command carries on from the held pose. Energising needs an unbroken
+    /// stream, so a gap this long also restarts the doorway's qualification.
     pub watchdog_steps: u32,
+    /// The host is gone after this many ticks without a command (at least
+    /// `watchdog_steps`): the motion watchdog stops the arm (quick-stop) and
+    /// latches `FAULT_WATCHDOG`; the stream falls back to Idle and must
+    /// re-qualify. A time the ROBOT promises, not a multiple of the stream
+    /// period: a host that stutters at any rate only makes the arm hold, and a
+    /// stutter of 20-50 ms (a laptop, a busy OS) no longer ends what it was doing.
+    pub liveness_steps: u32,
     /// Unbroken-stream requirement before energising (200 = 100 ms @ 2 kHz).
     pub stable_steps: u32,
     /// Controlled-stop cap: quick-stop fires at the latest after this (4000 = 2 s).
@@ -36,6 +46,7 @@ pub struct SessionParams {
 impl SessionParams {
     pub const DEFAULT_2KHZ: Self = Self {
         watchdog_steps: 40,
+        liveness_steps: 600,
         stable_steps: 200,
         stop_timeout_steps: 4000,
         stop_velocity: 0.05,
@@ -196,13 +207,17 @@ impl Session {
     pub fn tick(&mut self, s: &TickStatus) -> Action {
         self.cmd_age = self.cmd_age.saturating_add(1);
         let stale = self.cmd_age >= self.params.watchdog_steps;
-        if stale {
-            // A silent host holds nothing: desired falls back to Idle and the
+        let gone = self.cmd_age >= self.params.liveness_steps.max(self.params.watchdog_steps);
+        if gone {
+            // A host gone holds nothing: desired falls back to Idle and the
             // stream must re-qualify from zero (stability + seq tracking reset).
             self.have_stream = false;
             self.desired = DesiredMode::Idle;
             self.stable = 0;
             self.reject_reported = false;
+        } else if stale {
+            // A gap: the arm holds; energising waits for an unbroken stream again.
+            self.stable = 0;
         } else {
             self.stable = self.stable.saturating_add(1);
         }
@@ -232,8 +247,8 @@ impl Session {
 
         match self.mode {
             Mode::Idle => self.tick_idle(stale, s),
-            Mode::Operating => self.tick_operating(stale, s),
-            Mode::Calibrating => self.tick_calibrating(stale, s),
+            Mode::Operating => self.tick_operating(gone, s),
+            Mode::Calibrating => self.tick_calibrating(gone, s),
         }
     }
 
@@ -299,8 +314,11 @@ impl Session {
         }
     }
 
-    fn tick_operating(&mut self, stale: bool, s: &TickStatus) -> Action {
-        if stale {
+    /// `gone`: no command for `liveness_steps`. A shorter gap only makes the
+    /// arm hold (the controller does that on the command age), see
+    /// [`holding`](Session::holding).
+    fn tick_operating(&mut self, gone: bool, s: &TickStatus) -> Action {
+        if gone {
             // Watchdog: immediate quick-stop — the same proven path as the
             // fail-silent chain; the drives brake from any speed.
             //
@@ -336,10 +354,20 @@ impl Session {
         Action::None
     }
 
-    fn tick_calibrating(&mut self, stale: bool, s: &TickStatus) -> Action {
-        if stale {
+    /// A run that ends on its own (done, failed, the stream gone) re-arms the
+    /// idle-first doorway: the host is still streaming `Calibrate` when it ends
+    /// and only learns of it from the event. Without the re-arm that stream
+    /// started the next run at once, whose refusal (or, worse, its motion)
+    /// replaced the event before the host saw it -- tiro_v2 (2026-11-27): a
+    /// finished run, its CALIB_DONE overwritten by CALIB_FAILED(once per boot)
+    /// while the flash write held up the telemetry.
+    fn tick_calibrating(&mut self, gone: bool, s: &TickStatus) -> Action {
+        // The robot runs the calibration on its own: a gap shorter than the
+        // liveness changes nothing; a host gone ends the run.
+        if gone {
             self.post_event(EVT_CALIB_FAILED, CALIB_FAIL_STREAM);
             self.enter_idle();
+            self.seen_idle = false;
             return Action::QuickStop;
         }
         if self.desired == DesiredMode::Idle {
@@ -351,11 +379,13 @@ impl Session {
             Some(Ok(())) => {
                 self.post_event(EVT_CALIB_DONE, 0);
                 self.enter_idle();
+                self.seen_idle = false;
                 Action::QuickStop
             }
             Some(Err(detail)) => {
                 self.post_event(EVT_CALIB_FAILED, detail);
                 self.enter_idle();
+                self.seen_idle = false;
                 Action::QuickStop
             }
             None => Action::None,
@@ -406,6 +436,17 @@ impl Session {
         self.params.watchdog_steps
     }
 
+    /// Ticks without a command after which the host counts as gone.
+    pub fn liveness_steps(&self) -> u32 {
+        self.params.liveness_steps.max(self.params.watchdog_steps)
+    }
+
+    /// Energised and the stream in a gap: the arm stops following and holds
+    /// where it braked to, until a command comes or the host counts as gone.
+    pub fn holding(&self) -> bool {
+        self.mode == Mode::Operating && self.cmd_age >= self.params.watchdog_steps && !self.stopping
+    }
+
     pub fn last_cmd_seq(&self) -> u32 {
         self.last_seq
     }
@@ -430,6 +471,7 @@ impl Session {
     /// TELEMETRY/INFO `state_flags` byte (bus/calib are firmware-observed).
     pub fn state_flags(&self, bus_healthy: bool, calib_present: bool) -> u8 {
         (self.stopping as u8) * FLAG_STOPPING
+            | (self.holding() as u8) * FLAG_HOLDING
             | (self.fault_latched as u8) * FLAG_FAULT_LATCHED
             | (calib_present as u8) * FLAG_CALIB_PRESENT
             | (bus_healthy as u8) * FLAG_BUS_HEALTHY
