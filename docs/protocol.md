@@ -370,8 +370,9 @@ While CALIBRATING the robot runs on its own, so only the second stage applies.
 While latched, nothing energises. It clears when the cause is gone **and** the host
 streams `desired = Idle` — the host's acknowledgement that it saw the fault.
 
-**CALIBRATING** runs the robot's own model calibration (gravity and friction) and
-applies the result (CALIB_DONE). A successful run happens once per power cycle;
+**CALIBRATING** runs the robot's own model calibration (gravity, and where the
+robot has them friction and inertia, fitted as one model) and applies the result
+(CALIB_DONE). `calib_progress` covers the whole run; it is not linear in time. A successful run happens once per power cycle;
 another attempt is refused with CALIB_FAILED(6). An aborted run can be retried.
 However a run ends (done, failed, the stream lost), the robot leaves Idle again
 only after the host has streamed `desired = Idle`: a host that is still asking

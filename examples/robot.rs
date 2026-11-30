@@ -26,10 +26,12 @@
 //! Every joint gets the stiffness scale `--scale` (default 0.3); the robot decides which joints
 //! it actually energises. Ctrl+C stops the stream, and the robot's watchdog stops the arm.
 //!
-//! `calibrate-gravity` runs the robot's own gravity calibration: the robot takes the arm
-//! through its planned poses on its own, measures what holds it in each, fits the gravity model
-//! and stores it. It can take a quarter of an hour. Ctrl+C stops the stream, the robot's
-//! watchdog stops the run, and nothing is stored.
+//! `calibrate-gravity` runs the robot's own model calibration: the robot takes the arm
+//! through its planned poses and motions on its own, fits its gravity (and, where it has
+//! them, its friction and inertia) and stores them. It can take half an hour. Ctrl+C stops
+//! the stream, the robot's watchdog stops the run, and nothing is stored. `--log f.csv`
+//! writes every telemetry frame of the arm `--log-arm` (default left) to `f.csv`: its joint
+//! positions, velocities, commanded and measured torques, for a look at the run off the robot.
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -79,7 +81,8 @@ fn usage() -> ExitCode {
          \x20                                    energise, move one joint there and back\n\
          \x20 hold <arm> [seconds] [--scale s] --yes\n\
          \x20                                    energise and hold where the arm stands (default 60 s)\n\
-         \x20 calibrate-gravity --yes            the robot's gravity calibration: the arm moves through its range"
+         \x20 calibrate-gravity [--log f.csv] [--log-arm <left|right>] --yes\n\
+         \x20                                    the robot's model calibration: the arm moves through its range"
     );
     ExitCode::from(2)
 }
@@ -100,6 +103,15 @@ fn main() -> ExitCode {
             return usage();
         };
         log = Some(path);
+        args.drain(i..i + 2);
+    }
+    let mut log_arm = Arm::Left;
+    if let Some(i) = args.iter().position(|a| a == "--log-arm") {
+        log_arm = match args.get(i + 1).map(String::as_str) {
+            Some("left") => Arm::Left,
+            Some("right") => Arm::Right,
+            _ => return usage(),
+        };
         args.drain(i..i + 2);
     }
     let mut scale = 0.3f32;
@@ -229,7 +241,7 @@ fn main() -> ExitCode {
                 eprintln!("the gravity calibration moves the arm through its whole range: make sure it is free, then add --yes");
                 return ExitCode::from(2);
             }
-            calibrate_gravity(&robot)
+            calibrate_gravity(&robot, log.as_deref(), log_arm)
         }
         _ => usage(),
     }
@@ -646,7 +658,27 @@ fn hold(robot: &Robot, arm: Arm, seconds: f32, scale: f32) -> ExitCode {
     if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-fn calibrate_gravity(robot: &Robot) -> ExitCode {
+fn calibrate_gravity(robot: &Robot, log: Option<&str>, log_arm: Arm) -> ExitCode {
+    use std::io::Write as _;
+    let mut log = match log.map(std::fs::File::create).transpose() {
+        Ok(f) => f.map(std::io::BufWriter::new),
+        Err(e) => {
+            eprintln!("log: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(f) = log.as_mut() {
+        let cols = |name: &str| (1..=7).map(|k| format!("{name}{k}")).collect::<Vec<_>>().join(",");
+        let _ = writeln!(
+            f,
+            "t_s,robot_tick,progress,{},{},{},{}",
+            cols("q_rad_"),
+            cols("v_rps_"),
+            cols("tau_cmd_nm_"),
+            cols("tau_act_nm_")
+        );
+    }
+    let mut last_tick = None;
     let started = std::time::Instant::now();
     let begin = match robot.calibrate_begin(started + Duration::from_secs(10)) {
         Ok(b) => b,
@@ -674,6 +706,29 @@ fn calibrate_gravity(robot: &Robot) -> ExitCode {
         }
         robot.set_command(Arm::Left, keep_alive);
         robot.set_command(Arm::Right, keep_alive);
+        if let Some(f) = log.as_mut() {
+            if let Ok(s) = robot.state() {
+                if last_tick != Some(s.tick) {
+                    last_tick = Some(s.tick);
+                    let a = match log_arm {
+                        Arm::Left => s.left,
+                        Arm::Right => s.right,
+                    };
+                    let j = |v: &[f32; 7], d: usize| v.iter().map(|x| format!("{x:.d$}")).collect::<Vec<_>>().join(",");
+                    let _ = writeln!(
+                        f,
+                        "{:.4},{},{},{},{},{},{}",
+                        started.elapsed().as_secs_f64(),
+                        s.tick,
+                        s.calib_progress,
+                        j(&a.position, 5),
+                        j(&a.velocity, 4),
+                        j(&a.torque_cmd, 4),
+                        j(&a.torque_act, 4)
+                    );
+                }
+            }
+        }
         if std::time::Instant::now() >= next_print {
             next_print += Duration::from_secs(2);
             let (gap, call) = robot.take_send_timing();
@@ -692,6 +747,9 @@ fn calibrate_gravity(robot: &Robot) -> ExitCode {
         std::thread::sleep(Duration::from_millis(2));
     };
     robot.calibrate_end();
+    if let Some(mut f) = log {
+        let _ = f.flush();
+    }
     match outcome {
         Ok(()) => {
             println!("{:5.0} s  Idle  100 %", started.elapsed().as_secs_f32());
