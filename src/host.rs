@@ -198,6 +198,8 @@ struct State {
 }
 
 struct Shared {
+    /// The host clock's zero for command stamps ([`Robot::host_time_us`]).
+    epoch: Instant,
     m: Mutex<State>,
     cv: Condvar,
     sock: UdpSocket,
@@ -245,6 +247,7 @@ impl Robot {
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
         let sh = Arc::new(Shared {
+            epoch: Instant::now(),
             m: Mutex::new(State {
                 core: ClientCore::new(seed),
                 send_log: [(u32::MAX, Instant::now()); SEND_LOG],
@@ -436,7 +439,14 @@ impl Robot {
     /// quarter period) as flood protection: a caller at the stream rate always
     /// passes, a runaway loop is capped at ~4× the rate. The heartbeat fills any
     /// gap the writes leave, and stays clear of them (see `tx_loop`).
-    pub fn set_command(&self, arm: Arm, cmd: ArmCommand) {
+    ///
+    /// An unstamped command (`stamp_us` 0) is stamped now
+    /// ([`host_time_us`](Self::host_time_us)): its target motion is taken as
+    /// valid at the moment of the call.
+    pub fn set_command(&self, arm: Arm, mut cmd: ArmCommand) {
+        if cmd.stamp_us == 0 {
+            cmd.stamp_us = self.host_time_us();
+        }
         let period = Duration::from_micros(u64::from(self.sh.period_us.load(Ordering::Relaxed)));
         let sow = self.sh.send_on_write.load(Ordering::Relaxed);
         let due = {
@@ -452,6 +462,18 @@ impl Robot {
         if due {
             send_command(&self.sh, true);
         }
+    }
+
+    /// The command the stream carries for `arm` now (the latest written, or
+    /// the hold `operate` set): where its target stands.
+    pub fn command(&self, arm: Arm) -> ArmCommand {
+        self.sh.m.lock().unwrap().core.arm_command(arm)
+    }
+
+    /// The host clock command stamps are on: µs since this `Robot` was
+    /// made, monotonic, wrapping (every ~71 min); never 0 (0 means unstamped).
+    pub fn host_time_us(&self) -> u32 {
+        (self.sh.epoch.elapsed().as_micros() as u32).max(1)
     }
 
     /// Toggle send-on-write (default on). Off = the classic heartbeat-only stream
@@ -487,11 +509,14 @@ impl Robot {
         let deadline = Instant::now() + timeout;
         self.arm_idle(deadline)?;
         let t = self.wait_telemetry(deadline)?;
+        let now = self.host_time_us();
         let hold = |arm: &ArmTelemetry| ArmCommand {
             target_position: arm.position,
             target_velocity: [0.0; 7],
+            target_acceleration: [0.0; 7],
             tau_ff: [0.0; 7],
             scale,
+            stamp_us: now,
         };
         let start = {
             let mut st = self.sh.m.lock().unwrap();

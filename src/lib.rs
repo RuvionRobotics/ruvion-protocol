@@ -39,6 +39,7 @@ pub mod config;
 pub mod host;
 pub mod service;
 pub mod session;
+pub mod timing;
 pub mod wire;
 
 pub use client::{CalibFail, ClientCore, Event, Reject};

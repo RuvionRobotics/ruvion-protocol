@@ -140,6 +140,14 @@ impl ClientCore {
         self.desired
     }
 
+    /// The command the stream carries for `arm` now.
+    pub fn arm_command(&self, arm: crate::Arm) -> ArmCommand {
+        match arm {
+            crate::Arm::Left => self.left,
+            crate::Arm::Right => self.right,
+        }
+    }
+
     pub fn set_left(&mut self, cmd: ArmCommand) {
         self.left = cmd;
     }

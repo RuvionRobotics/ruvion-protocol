@@ -22,8 +22,10 @@ fn sample_arm_command(seed: f32) -> ArmCommand {
     ArmCommand {
         target_position: core::array::from_fn(|k| seed + k as f32 * 0.1),
         target_velocity: core::array::from_fn(|k| -seed + k as f32 * 0.01),
+        target_acceleration: core::array::from_fn(|k| seed * 2.0 - k as f32),
         tau_ff: core::array::from_fn(|k| seed * (k as f32 - 3.0)),
         scale: core::array::from_fn(|k| k as f32 / 7.0),
+        stamp_us: 0x8000_0000 + (seed * 1000.0) as u32,
     }
 }
 
@@ -139,10 +141,11 @@ fn urdf_hash_is_fnv1a() {
 fn command_reserved_bytes_stay_zero() {
     // Bytes 8..12 carried the connection nonce before the connection model was
     // retired. They are reserved now: encode must zero them (a client that still
-    // sets them is simply ignored) and the length must not move.
+    // sets them is simply ignored). The length: 16 + 2 arm blocks of 144
+    // (angles, rates, accelerations, feedforward, scale, the stamp).
     let mut buf = [0u8; wire::MAX_LEN];
     let n = wire::encode_command(&sample_command(), &mut buf).unwrap();
-    assert_eq!(n, 240, "COMMAND length is unchanged by dropping the nonce");
+    assert_eq!(n, 304);
     assert_eq!(&buf[8..12], &[0, 0, 0, 0]);
     // A stale client's leftover nonce bytes parse to the SAME command.
     let mut legacy = buf;

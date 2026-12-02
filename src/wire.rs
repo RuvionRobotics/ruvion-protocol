@@ -31,7 +31,7 @@ pub const MSG_CONFIG_ACK: u8 = 0x83;
 pub const MSG_SERVICE_ACK: u8 = 0x85;
 pub const MSG_URDF_CHUNK: u8 = 0x86;
 
-pub const COMMAND_LEN: usize = 240;
+pub const COMMAND_LEN: usize = 304;
 pub const QUERY_LEN: usize = 8;
 pub const SESSION_CONFIG_LEN: usize = 19;
 pub const TELEMETRY_LEN: usize = 253;
@@ -159,14 +159,24 @@ pub enum DesiredMode {
     Calibrate,
 }
 
-/// One arm's share of a COMMAND: the target motion, the feedforward torque and
-/// the per-joint stiffness scale (the gain door turns each into kp/kd).
+/// One arm's share of a COMMAND: the target motion (angles, rates,
+/// accelerations) and the host time it is valid at, the feedforward torque
+/// and the per-joint stiffness scale (the gain door turns each into kp/kd).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArmCommand {
     pub target_position: [f32; 7],
     pub target_velocity: [f32; 7],
+    /// [rad/s²]; with a stamp the robot rides the target, see `stamp_us`.
+    pub target_acceleration: [f32; 7],
     pub tau_ff: [f32; 7],
     pub scale: [f32; 7],
+    /// The host time [µs, wrapping] the target motion is valid at, on the
+    /// host's monotonic clock; 0: unstamped. With a stamp the robot carries
+    /// the target on to its own now (it estimates the host clock from the
+    /// stamps), so network jitter does not shake it, and follows it exactly
+    /// while it keeps within the robot's limits. Unstamped, the target is
+    /// taken as of its arrival.
+    pub stamp_us: u32,
 }
 
 impl ArmCommand {
@@ -174,8 +184,10 @@ impl ArmCommand {
     pub const ZERO: Self = Self {
         target_position: [0.0; 7],
         target_velocity: [0.0; 7],
+        target_acceleration: [0.0; 7],
         tau_ff: [0.0; 7],
         scale: [0.0; 7],
+        stamp_us: 0,
     };
 }
 
@@ -524,20 +536,27 @@ fn checked_type(buf: &[u8]) -> Option<u8> {
     Some(buf[3])
 }
 
+/// One arm's block in a COMMAND [bytes].
+pub const ARM_COMMAND_LEN: usize = 144;
+
 fn arm_command_at(b: &[u8], o: usize) -> Option<ArmCommand> {
     Some(ArmCommand {
         target_position: f32x7_at(b, o)?,
         target_velocity: f32x7_at(b, o + 28)?,
-        tau_ff: f32x7_at(b, o + 56)?,
-        scale: f32x7_at(b, o + 84)?,
+        target_acceleration: f32x7_at(b, o + 56)?,
+        tau_ff: f32x7_at(b, o + 84)?,
+        scale: f32x7_at(b, o + 112)?,
+        stamp_us: u32_at(b, o + 140),
     })
 }
 
 fn put_arm_command(b: &mut [u8], o: usize, a: &ArmCommand) {
     put_f32x7(b, o, &a.target_position);
     put_f32x7(b, o + 28, &a.target_velocity);
-    put_f32x7(b, o + 56, &a.tau_ff);
-    put_f32x7(b, o + 84, &a.scale);
+    put_f32x7(b, o + 56, &a.target_acceleration);
+    put_f32x7(b, o + 84, &a.tau_ff);
+    put_f32x7(b, o + 112, &a.scale);
+    put_u32(b, o + 140, a.stamp_us);
 }
 
 fn arm_telemetry_at(b: &[u8], o: usize) -> Option<ArmTelemetry> {
@@ -571,7 +590,7 @@ pub fn parse_host(buf: &[u8]) -> Option<HostMsg> {
                 // bytes 8..12 reserved (was nonce) — ignored.
                 desired,
                 left: arm_command_at(buf, 16)?,
-                right: arm_command_at(buf, 128)?,
+                right: arm_command_at(buf, 16 + ARM_COMMAND_LEN)?,
             }))
         }
         MSG_QUERY if buf.len() == QUERY_LEN => Some(HostMsg::Query(QueryMsg { token: u32_at(buf, 4) })),
@@ -705,7 +724,7 @@ pub fn encode_command(m: &CommandMsg, out: &mut [u8]) -> Option<usize> {
         DesiredMode::Calibrate => 2,
     };
     put_arm_command(b, 16, &m.left);
-    put_arm_command(b, 128, &m.right);
+    put_arm_command(b, 16 + ARM_COMMAND_LEN, &m.right);
     Some(COMMAND_LEN)
 }
 

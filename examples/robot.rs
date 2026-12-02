@@ -537,6 +537,8 @@ fn move_joint(
             let mut command = wire::ArmCommand {
                 target_position: start,
                 target_velocity: [0.0; 7],
+                target_acceleration: [0.0; 7],
+                stamp_us: 0,
                 tau_ff: [0.0; 7],
                 scale: [scale; 7],
             };
@@ -616,6 +618,8 @@ fn hold(robot: &Robot, arm: Arm, seconds: f32, scale: f32) -> ExitCode {
     let command = wire::ArmCommand {
         target_position: start,
         target_velocity: [0.0; 7],
+        target_acceleration: [0.0; 7],
+        stamp_us: 0,
         tau_ff: [0.0; 7],
         scale: [scale; 7],
     };
@@ -693,6 +697,8 @@ fn calibrate_gravity(robot: &Robot, log: Option<&str>, log_arm: Arm) -> ExitCode
     let keep_alive = wire::ArmCommand {
         target_position: [0.0; 7],
         target_velocity: [0.0; 7],
+        target_acceleration: [0.0; 7],
+        stamp_us: 0,
         tau_ff: [0.0; 7],
         scale: [0.0; 7],
     };

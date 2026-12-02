@@ -72,7 +72,7 @@ Common header, 4 bytes: `magic[2] = "LG"`, `version u8` (= MAJOR = 1),
 
 | Type | Direction | Length |
 |---|---|---|
-| 0x01 COMMAND | host → robot | 240 |
+| 0x01 COMMAND | host → robot | 304 |
 | 0x02 QUERY | host → robot | 8 |
 | 0x03 SESSION_CONFIG | host → robot | 19 |
 | 0x05 DRIVE_SERVICE | host → robot | 12 |
@@ -87,7 +87,7 @@ Common header, 4 bytes: `magic[2] = "LG"`, `version u8` (= MAJOR = 1),
 ignored on receipt. Units: positions rad, velocities rad/s, torques Nm, all on
 the joint (output) side. Each arm has joints J1..J7; arm 0 is left, arm 1 right.
 
-### COMMAND (0x01, 240 B)
+### COMMAND (0x01, 304 B)
 
 | Offset | Field | Type |
 |---|---|---|
@@ -95,11 +95,19 @@ the joint (output) side. Each arm has joints J1..J7; arm 0 is left, arm 1 right.
 | 8 | reserved | 4 B |
 | 12 | desired_mode | u8: 0 Idle, 1 Operate, 2 Calibrate |
 | 13 | reserved | 3 B |
-| 16 | left arm | 112 B, see below |
-| 128 | right arm | 112 B |
+| 16 | left arm | 144 B, see below |
+| 160 | right arm | 144 B |
 
-Each arm: `target_position[7]`, `target_velocity[7]`, `tau_ff[7]`, `scale[7]`, all
-f32 (28 B each).
+Each arm:
+
+| Offset | Field | Type |
+|---|---|---|
+| 0 | target_position[7] | f32 |
+| 28 | target_velocity[7] | f32 |
+| 56 | target_acceleration[7] | f32 |
+| 84 | tau_ff[7] | f32 |
+| 112 | scale[7] | f32 |
+| 140 | stamp_us | u32 |
 
 - `seq` must increase (wrapping compare); an older or repeated `seq` is ignored.
   After the stream has gone stale (§4) the robot accepts any `seq` again, so a
@@ -111,6 +119,23 @@ f32 (28 B each).
   ±`tau_limit`. With gravity compensation off and `scale = 0` it is the only
   torque path, and the host closes the loop itself.
 - An arm the robot does not have is ignored.
+- `stamp_us` is the host time the arm's target motion (position, velocity,
+  acceleration) is valid at: µs on the host's monotonic clock, wrapping. 0 means
+  unstamped. A host stamps each target when it computes it, and keeps that stamp
+  when it sends the same command again.
+  - **Stamped**, the robot reads the host clock from the stamps: the least
+    *arrival − stamp* over the last second is the clocks' offset plus the
+    fastest delivery, whatever the jitter, and it follows the clocks drifting
+    apart. It carries the newest target on to its own now (with the target's
+    acceleration and the jerk between the last two targets, by their stamps)
+    and its reference rides that target exactly while it keeps within the
+    robot's limits and continues the reference; otherwise it follows the target
+    within its limits. A stamp more than 1 s older or 10 s newer than the
+    newest one starts the clock over (a new host). A target is carried on for at
+    most 60 ms; then it stands.
+  - **Unstamped**, the target is taken as of its arrival and carried on along
+    its velocity, and the robot follows it within its limits. A stream as hard
+    as those limits then overshoots where it turns: stamp it.
 
 ### TELEMETRY (0x81, 253 B)
 
