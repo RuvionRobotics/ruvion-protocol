@@ -148,20 +148,21 @@ Each gripper (an arm's parallel gripper, if its URDF gives it one):
 
 | Offset | Field | Type |
 |---|---|---|
-| 0 | target_position | f32, the opening between the jaws [m] |
-| 4 | target_velocity | f32 [m/s] |
-| 8 | target_acceleration | f32 [m/s²] |
-| 12 | force | f32, feed-forward force along the opening [N]; negative closes |
+| 0 | target_position | f32, its motor's angle [rad]: 0 at the open stop, growing as it closes |
+| 4 | target_velocity | f32 [rad/s] |
+| 8 | target_acceleration | f32 [rad/s²] |
+| 12 | torque | f32, feed-forward torque [Nm]; positive closes |
 | 16 | scale | f32 ∈ [0, 1], its stiffness |
 | 20 | stamp_us | u32 |
 
-The gripper is controlled like a joint whose angle is its opening: the same
-reference (stamped or not, as above), the same gain door (`kp = scale ·
-max_stiffness`, `kd = √scale · max_damping` of its URDF `<gripper>`), the force
-clamped to its `force_limit`, its target kept within its opening limits. Its
-drive's torque follows from the force through the gripper's linkage, clamped to
-what the drive gives. It is energised with its arm; `operate` holds it where it
-stands. A gripper the arm does not have is ignored.
+The gripper is one more joint, its motor's angle: the same reference (stamped
+or not, as above), the same gain door (`kp = scale · max_stiffness`, `kd =
+√scale · max_damping` of its URDF `<gripper>`), the torque clamped to what its
+drive gives, its target kept within its limits. Nothing here is linear: how far
+the jaws stand apart at an angle, and how hard they press for a torque, is the
+gripper's linkage, which a host that wants millimetres or newtons applies
+itself (the URDF may carry it). It is energised with its arm; `operate` holds it
+where it stands. A gripper the arm does not have is ignored.
 
 ### TELEMETRY (0x81, 287 B)
 
@@ -188,9 +189,9 @@ Each arm: `position[7]`, `velocity[7]`, `torque_cmd[7]` (commanded), `torque_act
 (measured), all f32.
 
 Each gripper: `present` (u8: 1 if the arm has a gripper and its drive answers,
-else 0 and the rest zero), then f32 `position` (the opening [m]), `velocity`
-[m/s], `force_cmd` (commanded, as it went to the drive) and `force_act` (from
-the drive's measured torque through the linkage) [N].
+else 0 and the rest zero), then f32 `position` (its motor's angle [rad]),
+`velocity` [rad/s], `torque_cmd` (commanded) and `torque_act` (measured by its
+drive) [Nm].
 
 **Events** are latest-only: an event rides in every TELEMETRY until the next one
 replaces it, and the host deduplicates by `evt_seq`. Lasting conditions are also

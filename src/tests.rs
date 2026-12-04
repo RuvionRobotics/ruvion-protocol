@@ -39,7 +39,7 @@ fn sample_command() -> CommandMsg {
             target_position: 0.042,
             target_velocity: -0.1,
             target_acceleration: 2.5,
-            force: -12.0,
+            torque: 0.3,
             scale: 0.75,
             stamp_us: 0xdead_beef,
         },
@@ -264,7 +264,7 @@ fn telemetry_info_ack_roundtrip() {
             torque_act: [1.4; 7],
         },
         calib_progress: 42,
-        left_gripper: GripperTelemetry { present: true, position: 0.031, velocity: -0.05, force_cmd: -20.0, force_act: -18.5 },
+        left_gripper: GripperTelemetry { present: true, position: 1.2, velocity: -0.5, torque_cmd: 0.4, torque_act: 0.37 },
         right_gripper: GripperTelemetry::NONE,
     };
     let n = wire::encode_telemetry(&t, &mut buf).unwrap();

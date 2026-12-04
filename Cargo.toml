@@ -1,6 +1,6 @@
 [package]
 name = "ruvion-protocol"
-version = "1.0.0-alpha.3"
+version = "1.0.0-alpha.4"
 edition = "2024"
 description = "Ruvion robot host protocol: UDP wire format, session rules and a host client"
 license = "MIT OR Apache-2.0"

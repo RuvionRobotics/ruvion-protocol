@@ -230,16 +230,18 @@ impl ArmCommand {
     };
 }
 
-/// One arm's gripper share of a COMMAND: the target opening [m], its rate
-/// [m/s] and acceleration [m/s²], stamped like the arm's; a feedforward
-/// force [N] along the opening (negative closes) and the stiffness scale
-/// (0..1 of the gripper's envelope). Ignored for an arm without a gripper.
+/// One arm's gripper share of a COMMAND. The gripper is one more joint, its
+/// motor's angle: the target angle [rad] (0 at the open stop, growing as it
+/// closes), its rate [rad/s] and acceleration [rad/s²], stamped like the
+/// arm's; a feedforward torque [Nm] (positive closes) and the stiffness
+/// scale (0..1 of the gripper's envelope). Ignored for an arm without a
+/// gripper.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GripperCommand {
     pub target_position: f32,
     pub target_velocity: f32,
     pub target_acceleration: f32,
-    pub force: f32,
+    pub torque: f32,
     pub scale: f32,
     /// As [`ArmCommand::stamp_us`].
     pub stamp_us: u32,
@@ -248,7 +250,7 @@ pub struct GripperCommand {
 impl GripperCommand {
     /// Hold at zero with zero authority, as [`ArmCommand::ZERO`].
     pub const ZERO: Self =
-        Self { target_position: 0.0, target_velocity: 0.0, target_acceleration: 0.0, force: 0.0, scale: 0.0, stamp_us: 0 };
+        Self { target_position: 0.0, target_velocity: 0.0, target_acceleration: 0.0, torque: 0.0, scale: 0.0, stamp_us: 0 };
 }
 
 /// The 250 Hz host command (latest wins by `seq`).
@@ -589,22 +591,21 @@ impl ArmTelemetry {
     };
 }
 
-/// One arm's gripper in a TELEMETRY: its opening [m] and rate [m/s], the
-/// force [N] the controller commands along the opening and the one its drive
-/// gives (from the drive's torque through the linkage). All zero and
-/// `present` false for an arm without a gripper, or one whose drive does not
-/// answer.
+/// One arm's gripper in a TELEMETRY: its motor's angle [rad] (0 at the open
+/// stop, growing as it closes) and rate [rad/s], the torque [Nm] the
+/// controller commands and the one its drive gives. All zero and `present`
+/// false for an arm without a gripper, or one whose drive does not answer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GripperTelemetry {
     pub present: bool,
     pub position: f32,
     pub velocity: f32,
-    pub force_cmd: f32,
-    pub force_act: f32,
+    pub torque_cmd: f32,
+    pub torque_act: f32,
 }
 
 impl GripperTelemetry {
-    pub const NONE: Self = Self { present: false, position: 0.0, velocity: 0.0, force_cmd: 0.0, force_act: 0.0 };
+    pub const NONE: Self = Self { present: false, position: 0.0, velocity: 0.0, torque_cmd: 0.0, torque_act: 0.0 };
 }
 
 /// The 250 Hz robot telemetry (state + event piggyback + both arms).
@@ -788,7 +789,7 @@ fn gripper_command_at(b: &[u8], o: usize) -> Option<GripperCommand> {
         target_position: f32_at(b, o)?,
         target_velocity: f32_at(b, o + 4)?,
         target_acceleration: f32_at(b, o + 8)?,
-        force: f32_at(b, o + 12)?,
+        torque: f32_at(b, o + 12)?,
         scale: f32_at(b, o + 16)?,
         stamp_us: u32_at(b, o + 20),
     })
@@ -798,7 +799,7 @@ fn put_gripper_command(b: &mut [u8], o: usize, g: &GripperCommand) {
     put_f32(b, o, g.target_position);
     put_f32(b, o + 4, g.target_velocity);
     put_f32(b, o + 8, g.target_acceleration);
-    put_f32(b, o + 12, g.force);
+    put_f32(b, o + 12, g.torque);
     put_f32(b, o + 16, g.scale);
     put_u32(b, o + 20, g.stamp_us);
 }
@@ -813,8 +814,8 @@ fn gripper_telemetry_at(b: &[u8], o: usize) -> Option<GripperTelemetry> {
         present: b[o] != 0,
         position: f32_at(b, o + 1)?,
         velocity: f32_at(b, o + 5)?,
-        force_cmd: f32_at(b, o + 9)?,
-        force_act: f32_at(b, o + 13)?,
+        torque_cmd: f32_at(b, o + 9)?,
+        torque_act: f32_at(b, o + 13)?,
     })
 }
 
@@ -822,8 +823,8 @@ fn put_gripper_telemetry(b: &mut [u8], o: usize, g: &GripperTelemetry) {
     b[o] = g.present as u8;
     put_f32(b, o + 1, g.position);
     put_f32(b, o + 5, g.velocity);
-    put_f32(b, o + 9, g.force_cmd);
-    put_f32(b, o + 13, g.force_act);
+    put_f32(b, o + 9, g.torque_cmd);
+    put_f32(b, o + 13, g.torque_act);
 }
 
 fn arm_telemetry_at(b: &[u8], o: usize) -> Option<ArmTelemetry> {
