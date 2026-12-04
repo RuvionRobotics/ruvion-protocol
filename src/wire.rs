@@ -31,10 +31,10 @@ pub const MSG_CONFIG_ACK: u8 = 0x83;
 pub const MSG_SERVICE_ACK: u8 = 0x85;
 pub const MSG_URDF_CHUNK: u8 = 0x86;
 
-pub const COMMAND_LEN: usize = 304;
+pub const COMMAND_LEN: usize = 352;
 pub const QUERY_LEN: usize = 8;
 pub const SESSION_CONFIG_LEN: usize = 19;
-pub const TELEMETRY_LEN: usize = 253;
+pub const TELEMETRY_LEN: usize = 287;
 pub const INFO_LEN: usize = 237;
 pub const CONFIG_ACK_LEN: usize = 23;
 pub const DRIVE_SERVICE_LEN: usize = 12;
@@ -191,6 +191,27 @@ impl ArmCommand {
     };
 }
 
+/// One arm's gripper share of a COMMAND: the target opening [m], its rate
+/// [m/s] and acceleration [m/s²], stamped like the arm's; a feedforward
+/// force [N] along the opening (negative closes) and the stiffness scale
+/// (0..1 of the gripper's envelope). Ignored for an arm without a gripper.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GripperCommand {
+    pub target_position: f32,
+    pub target_velocity: f32,
+    pub target_acceleration: f32,
+    pub force: f32,
+    pub scale: f32,
+    /// As [`ArmCommand::stamp_us`].
+    pub stamp_us: u32,
+}
+
+impl GripperCommand {
+    /// Hold at zero with zero authority, as [`ArmCommand::ZERO`].
+    pub const ZERO: Self =
+        Self { target_position: 0.0, target_velocity: 0.0, target_acceleration: 0.0, force: 0.0, scale: 0.0, stamp_us: 0 };
+}
+
 /// The 250 Hz host command (latest wins by `seq`).
 ///
 /// Wire bytes 8..12 are RESERVED (sent zero) — they carried the connection
@@ -202,6 +223,9 @@ pub struct CommandMsg {
     pub desired: DesiredMode,
     pub left: ArmCommand,
     pub right: ArmCommand,
+    /// Each arm's gripper.
+    pub left_gripper: GripperCommand,
+    pub right_gripper: GripperCommand,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -246,6 +270,10 @@ pub struct SessionConfigMsg {
 pub const GRAV_COMP_KEEP: u8 = 0;
 pub const GRAV_COMP_ON: u8 = 1;
 pub const GRAV_COMP_OFF: u8 = 2;
+
+/// The drive number of an arm's gripper in a DRIVE_SERVICE (its joints'
+/// drives are 1..=7).
+pub const GRIPPER_DRIVE: u8 = 8;
 
 /// What a DRIVE_SERVICE asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,7 +333,7 @@ pub struct DriveServiceMsg {
     pub token: u32,
     pub arm: Arm,
     /// The arm's drive 1..=7 — a drive, not a joint: the wrist's two motors
-    /// are drives 6 and 7.
+    /// are drives 6 and 7 — or [`GRIPPER_DRIVE`], the arm's gripper's.
     pub drive: u8,
     pub op: ServiceOp,
 }
@@ -392,6 +420,24 @@ impl ArmTelemetry {
     };
 }
 
+/// One arm's gripper in a TELEMETRY: its opening [m] and rate [m/s], the
+/// force [N] the controller commands along the opening and the one its drive
+/// gives (from the drive's torque through the linkage). All zero and
+/// `present` false for an arm without a gripper, or one whose drive does not
+/// answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GripperTelemetry {
+    pub present: bool,
+    pub position: f32,
+    pub velocity: f32,
+    pub force_cmd: f32,
+    pub force_act: f32,
+}
+
+impl GripperTelemetry {
+    pub const NONE: Self = Self { present: false, position: 0.0, velocity: 0.0, force_cmd: 0.0, force_act: 0.0 };
+}
+
 /// The 250 Hz robot telemetry (state + event piggyback + both arms).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TelemetryMsg {
@@ -410,6 +456,9 @@ pub struct TelemetryMsg {
     /// CALIBRATING; 0 otherwise. A ~15 min run is otherwise indistinguishable
     /// from a hang.
     pub calib_progress: u8,
+    /// Each arm's gripper.
+    pub left_gripper: GripperTelemetry,
+    pub right_gripper: GripperTelemetry,
 }
 
 /// The QUERY response: identity, protocol version and capabilities, and the
@@ -559,6 +608,54 @@ fn put_arm_command(b: &mut [u8], o: usize, a: &ArmCommand) {
     put_u32(b, o + 140, a.stamp_us);
 }
 
+/// One gripper's block in a COMMAND [bytes].
+pub const GRIPPER_COMMAND_LEN: usize = 24;
+/// Where the grippers' blocks start in a COMMAND (after both arms').
+const GRIPPER_COMMAND_AT: usize = 16 + 2 * ARM_COMMAND_LEN;
+
+fn gripper_command_at(b: &[u8], o: usize) -> Option<GripperCommand> {
+    Some(GripperCommand {
+        target_position: f32_at(b, o)?,
+        target_velocity: f32_at(b, o + 4)?,
+        target_acceleration: f32_at(b, o + 8)?,
+        force: f32_at(b, o + 12)?,
+        scale: f32_at(b, o + 16)?,
+        stamp_us: u32_at(b, o + 20),
+    })
+}
+
+fn put_gripper_command(b: &mut [u8], o: usize, g: &GripperCommand) {
+    put_f32(b, o, g.target_position);
+    put_f32(b, o + 4, g.target_velocity);
+    put_f32(b, o + 8, g.target_acceleration);
+    put_f32(b, o + 12, g.force);
+    put_f32(b, o + 16, g.scale);
+    put_u32(b, o + 20, g.stamp_us);
+}
+
+/// One gripper's block in a TELEMETRY [bytes].
+pub const GRIPPER_TELEMETRY_LEN: usize = 17;
+/// Where the grippers' blocks start in a TELEMETRY (after `calib_progress`).
+const GRIPPER_TELEMETRY_AT: usize = 253;
+
+fn gripper_telemetry_at(b: &[u8], o: usize) -> Option<GripperTelemetry> {
+    Some(GripperTelemetry {
+        present: b[o] != 0,
+        position: f32_at(b, o + 1)?,
+        velocity: f32_at(b, o + 5)?,
+        force_cmd: f32_at(b, o + 9)?,
+        force_act: f32_at(b, o + 13)?,
+    })
+}
+
+fn put_gripper_telemetry(b: &mut [u8], o: usize, g: &GripperTelemetry) {
+    b[o] = g.present as u8;
+    put_f32(b, o + 1, g.position);
+    put_f32(b, o + 5, g.velocity);
+    put_f32(b, o + 9, g.force_cmd);
+    put_f32(b, o + 13, g.force_act);
+}
+
 fn arm_telemetry_at(b: &[u8], o: usize) -> Option<ArmTelemetry> {
     Some(ArmTelemetry {
         position: f32x7_at(b, o)?,
@@ -591,6 +688,8 @@ pub fn parse_host(buf: &[u8]) -> Option<HostMsg> {
                 desired,
                 left: arm_command_at(buf, 16)?,
                 right: arm_command_at(buf, 16 + ARM_COMMAND_LEN)?,
+                left_gripper: gripper_command_at(buf, GRIPPER_COMMAND_AT)?,
+                right_gripper: gripper_command_at(buf, GRIPPER_COMMAND_AT + GRIPPER_COMMAND_LEN)?,
             }))
         }
         MSG_QUERY if buf.len() == QUERY_LEN => Some(HostMsg::Query(QueryMsg { token: u32_at(buf, 4) })),
@@ -605,7 +704,7 @@ pub fn parse_host(buf: &[u8]) -> Option<HostMsg> {
         }
         MSG_DRIVE_SERVICE if buf.len() == DRIVE_SERVICE_LEN => {
             let drive = buf[9];
-            if !(1..=7).contains(&drive) {
+            if !(1..=GRIPPER_DRIVE).contains(&drive) {
                 return None;
             }
             Some(HostMsg::DriveService(DriveServiceMsg {
@@ -659,6 +758,8 @@ pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
             left: arm_telemetry_at(buf, 28)?,
             right: arm_telemetry_at(buf, 140)?,
             calib_progress: buf[252],
+            left_gripper: gripper_telemetry_at(buf, GRIPPER_TELEMETRY_AT)?,
+            right_gripper: gripper_telemetry_at(buf, GRIPPER_TELEMETRY_AT + GRIPPER_TELEMETRY_LEN)?,
         })),
         MSG_INFO if buf.len() == INFO_LEN => Some(RobotMsg::Info(InfoMsg {
             token: u32_at(buf, 4),
@@ -725,6 +826,8 @@ pub fn encode_command(m: &CommandMsg, out: &mut [u8]) -> Option<usize> {
     };
     put_arm_command(b, 16, &m.left);
     put_arm_command(b, 16 + ARM_COMMAND_LEN, &m.right);
+    put_gripper_command(b, GRIPPER_COMMAND_AT, &m.left_gripper);
+    put_gripper_command(b, GRIPPER_COMMAND_AT + GRIPPER_COMMAND_LEN, &m.right_gripper);
     Some(COMMAND_LEN)
 }
 
@@ -788,6 +891,8 @@ pub fn encode_telemetry(m: &TelemetryMsg, out: &mut [u8]) -> Option<usize> {
     put_arm_telemetry(b, 28, &m.left);
     put_arm_telemetry(b, 140, &m.right);
     b[252] = m.calib_progress.min(100);
+    put_gripper_telemetry(b, GRIPPER_TELEMETRY_AT, &m.left_gripper);
+    put_gripper_telemetry(b, GRIPPER_TELEMETRY_AT + GRIPPER_TELEMETRY_LEN, &m.right_gripper);
     Some(TELEMETRY_LEN)
 }
 
@@ -867,3 +972,6 @@ pub fn encode_service_ack(m: &ServiceAckMsg, out: &mut [u8]) -> Option<usize> {
     put_f32(b, 16, m.position);
     Some(SERVICE_ACK_LEN)
 }
+
+const _: () = assert!(GRIPPER_COMMAND_AT + 2 * GRIPPER_COMMAND_LEN == COMMAND_LEN);
+const _: () = assert!(GRIPPER_TELEMETRY_AT + 2 * GRIPPER_TELEMETRY_LEN == TELEMETRY_LEN);

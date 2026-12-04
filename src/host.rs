@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::client::{CalibFail, ClientCore, Event, Reject};
 use super::session::Mode;
 use super::wire::{
-    self, ArmCommand, ArmTelemetry, ConfigAckMsg, DesiredMode, DriveServiceMsg, InfoMsg, QueryMsg,
+    self, ArmCommand, ArmTelemetry, GripperCommand, GripperTelemetry, ConfigAckMsg, DesiredMode, DriveServiceMsg, InfoMsg, QueryMsg,
     RobotMsg, ServiceAckMsg, ServiceOp, SessionConfigMsg, TelemetryMsg, UrdfChunkMsg, UrdfReadMsg,
 };
 use crate::Arm;
@@ -116,6 +116,9 @@ pub struct RobotState {
     pub fault_bits: u16,
     pub left: ArmTelemetry,
     pub right: ArmTelemetry,
+    /// Each arm's gripper (`present` false without one).
+    pub left_gripper: GripperTelemetry,
+    pub right_gripper: GripperTelemetry,
     /// Robot-side age of the newest accepted COMMAND [2 kHz ticks].
     pub cmd_age_ticks: u16,
     pub tick: u32,
@@ -464,6 +467,30 @@ impl Robot {
         }
     }
 
+    /// Replace `arm`'s gripper command, as [`set_command`](Self::set_command)
+    /// does the arm's (stamped now if unstamped, sent on write).
+    pub fn set_gripper_command(&self, arm: Arm, mut cmd: GripperCommand) {
+        if cmd.stamp_us == 0 {
+            cmd.stamp_us = self.host_time_us();
+        }
+        let period = Duration::from_micros(u64::from(self.sh.period_us.load(Ordering::Relaxed)));
+        let sow = self.sh.send_on_write.load(Ordering::Relaxed);
+        let due = {
+            let mut st = self.sh.m.lock().unwrap();
+            st.core.set_gripper(arm, cmd);
+            st.last_write = Some(Instant::now());
+            sow && st.last_write_send.elapsed() >= period / 4
+        };
+        if due {
+            send_command(&self.sh, true);
+        }
+    }
+
+    /// The command the stream carries for `arm`'s gripper now.
+    pub fn gripper_command(&self, arm: Arm) -> GripperCommand {
+        self.sh.m.lock().unwrap().core.gripper_command(arm)
+    }
+
     /// The command the stream carries for `arm` now (the latest written, or
     /// the hold `operate` set): where its target stands.
     pub fn command(&self, arm: Arm) -> ArmCommand {
@@ -505,6 +532,12 @@ impl Robot {
     /// ramp robot-side). Blocks until OPERATING. On failure the stream falls
     /// back to Idle.
     pub fn operate(&self, scale: [f32; 7], timeout: Duration) -> Result<(), HostError> {
+        self.operate_with(scale, 1.0, timeout)
+    }
+
+    /// [`operate`](Self::operate), the grippers held where they stand at
+    /// `gripper_scale` (0..1 of their stiffness envelope).
+    pub fn operate_with(&self, scale: [f32; 7], gripper_scale: f32, timeout: Duration) -> Result<(), HostError> {
         // Fresh measured pose as the hold target for both arms.
         let deadline = Instant::now() + timeout;
         self.arm_idle(deadline)?;
@@ -518,11 +551,19 @@ impl Robot {
             scale,
             stamp_us: now,
         };
+        let hold_gripper = |g: &GripperTelemetry| GripperCommand {
+            target_position: g.position,
+            scale: gripper_scale,
+            stamp_us: now,
+            ..GripperCommand::ZERO
+        };
         let start = {
             let mut st = self.sh.m.lock().unwrap();
             let (l, r) = (hold(&t.left), hold(&t.right));
             st.core.set_left(l);
             st.core.set_right(r);
+            st.core.set_gripper(Arm::Left, hold_gripper(&t.left_gripper));
+            st.core.set_gripper(Arm::Right, hold_gripper(&t.right_gripper));
             st.core.set_desired(DesiredMode::Operate);
             st.evt_counter
         };
@@ -574,7 +615,7 @@ impl Robot {
     /// the ack is final — DONE, FAILED, REFUSED, ABORTED, or, for `Status`,
     /// whatever the first answer is. `on_ack` sees every answer (progress).
     ///
-    /// `drive`: 1..=7. Returns the final ack;
+    /// `drive`: 1..=7, or 8 for the arm's gripper. Returns the final ack;
     /// inspect `status`/`reason` — a refusal or failure is an answer, not an
     /// error. `Err` only for transport (no answer within `timeout`).
     pub fn drive_service(
@@ -812,6 +853,8 @@ fn decode_state(
         fault_bits: t.fault_bits,
         left: t.left,
         right: t.right,
+        left_gripper: t.left_gripper,
+        right_gripper: t.right_gripper,
         cmd_age_ticks: t.cmd_age_ticks,
         tick: t.tick,
         age,

@@ -10,7 +10,7 @@
 //! Like [`Session`](crate::Session), this is `no_std` and allocation-free — a client core can
 //! run on another microcontroller as well as inside the Python bindings.
 
-use super::wire::{self, ArmCommand, CommandMsg, DesiredMode, TelemetryMsg};
+use super::wire::{self, ArmCommand, CommandMsg, DesiredMode, GripperCommand, TelemetryMsg};
 
 /// Why a calibration run ended without applying fits (EVT_CALIB_FAILED detail).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +104,8 @@ pub struct ClientCore {
     desired: DesiredMode,
     left: ArmCommand,
     right: ArmCommand,
+    left_gripper: GripperCommand,
+    right_gripper: GripperCommand,
     /// Last event sequence seen; `None` until the first TELEMETRY — whose event
     /// is HISTORY (latest-only channel), swallowed as the dedup baseline.
     evt_seen: Option<u32>,
@@ -120,6 +122,8 @@ impl ClientCore {
             desired: DesiredMode::Idle,
             left: ArmCommand::ZERO,
             right: ArmCommand::ZERO,
+            left_gripper: GripperCommand::ZERO,
+            right_gripper: GripperCommand::ZERO,
             evt_seen: None,
             token: token_seed,
         }
@@ -148,6 +152,21 @@ impl ClientCore {
         }
     }
 
+    /// The command the stream carries for `arm`'s gripper now.
+    pub fn gripper_command(&self, arm: crate::Arm) -> GripperCommand {
+        match arm {
+            crate::Arm::Left => self.left_gripper,
+            crate::Arm::Right => self.right_gripper,
+        }
+    }
+
+    pub fn set_gripper(&mut self, arm: crate::Arm, cmd: GripperCommand) {
+        match arm {
+            crate::Arm::Left => self.left_gripper = cmd,
+            crate::Arm::Right => self.right_gripper = cmd,
+        }
+    }
+
     pub fn set_left(&mut self, cmd: ArmCommand) {
         self.left = cmd;
     }
@@ -164,6 +183,8 @@ impl ClientCore {
             desired: self.desired,
             left: self.left,
             right: self.right,
+            left_gripper: self.left_gripper,
+            right_gripper: self.right_gripper,
         }
     }
 

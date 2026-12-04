@@ -72,12 +72,12 @@ Common header, 4 bytes: `magic[2] = "LG"`, `version u8` (= MAJOR = 1),
 
 | Type | Direction | Length |
 |---|---|---|
-| 0x01 COMMAND | host → robot | 304 |
+| 0x01 COMMAND | host → robot | 352 |
 | 0x02 QUERY | host → robot | 8 |
 | 0x03 SESSION_CONFIG | host → robot | 19 |
 | 0x05 DRIVE_SERVICE | host → robot | 12 |
 | 0x06 URDF_READ | host → robot | 12 |
-| 0x81 TELEMETRY | robot → host | 253 |
+| 0x81 TELEMETRY | robot → host | 287 |
 | 0x82 INFO | robot → host | 237 |
 | 0x83 CONFIG_ACK | robot → host | 23 |
 | 0x85 SERVICE_ACK | robot → host | 20 |
@@ -87,7 +87,7 @@ Common header, 4 bytes: `magic[2] = "LG"`, `version u8` (= MAJOR = 1),
 ignored on receipt. Units: positions rad, velocities rad/s, torques Nm, all on
 the joint (output) side. Each arm has joints J1..J7; arm 0 is left, arm 1 right.
 
-### COMMAND (0x01, 304 B)
+### COMMAND (0x01, 352 B)
 
 | Offset | Field | Type |
 |---|---|---|
@@ -97,6 +97,8 @@ the joint (output) side. Each arm has joints J1..J7; arm 0 is left, arm 1 right.
 | 13 | reserved | 3 B |
 | 16 | left arm | 144 B, see below |
 | 160 | right arm | 144 B |
+| 304 | left gripper | 24 B, see below |
+| 328 | right gripper | 24 B |
 
 Each arm:
 
@@ -137,7 +139,26 @@ Each arm:
     its velocity, and the robot follows it within its limits. A stream as hard
     as those limits then overshoots where it turns: stamp it.
 
-### TELEMETRY (0x81, 253 B)
+Each gripper (an arm's parallel gripper, if its URDF gives it one):
+
+| Offset | Field | Type |
+|---|---|---|
+| 0 | target_position | f32, the opening between the jaws [m] |
+| 4 | target_velocity | f32 [m/s] |
+| 8 | target_acceleration | f32 [m/s²] |
+| 12 | force | f32, feed-forward force along the opening [N]; negative closes |
+| 16 | scale | f32 ∈ [0, 1], its stiffness |
+| 20 | stamp_us | u32 |
+
+The gripper is controlled like a joint whose angle is its opening: the same
+reference (stamped or not, as above), the same gain door (`kp = scale ·
+max_stiffness`, `kd = √scale · max_damping` of its URDF `<gripper>`), the force
+clamped to its `force_limit`, its target kept within its opening limits. Its
+drive's torque follows from the force through the gripper's linkage, clamped to
+what the drive gives. It is energised with its arm; `operate` holds it where it
+stands. A gripper the arm does not have is ignored.
+
+### TELEMETRY (0x81, 287 B)
 
 | Offset | Field | Type |
 |---|---|---|
@@ -155,9 +176,16 @@ Each arm:
 | 28 | left arm | 112 B |
 | 140 | right arm | 112 B |
 | 252 | calib_progress | u8, percent while Calibrating, else 0 |
+| 253 | left gripper | 17 B |
+| 270 | right gripper | 17 B |
 
 Each arm: `position[7]`, `velocity[7]`, `torque_cmd[7]` (commanded), `torque_act[7]`
 (measured), all f32.
+
+Each gripper: `present` (u8: 1 if the arm has a gripper and its drive answers,
+else 0 and the rest zero), then f32 `position` (the opening [m]), `velocity`
+[m/s], `force_cmd` (commanded, as it went to the drive) and `force_act` (from
+the drive's measured torque through the linkage) [N].
 
 **Events** are latest-only: an event rides in every TELEMETRY until the next one
 replaces it, and the host deduplicates by `evt_seq`. Lasting conditions are also
@@ -249,7 +277,7 @@ DRIVE_SERVICE:
 |---|---|---|
 | 4 | token | u32 |
 | 8 | arm | u8: 0 left, 1 right |
-| 9 | drive | u8: 1..7 |
+| 9 | drive | u8: 1..7, 8 = the arm's gripper |
 | 10 | op | u8, see below |
 | 11 | reserved | 1 B |
 

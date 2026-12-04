@@ -3,7 +3,7 @@
 //! service desk. The wire tests are the executable form of `docs/protocol.md` §3.
 
 use crate::session::{Action, Mode, Session, SessionParams, TickStatus};
-use crate::wire::{self, ArmCommand, ArmTelemetry, CommandMsg, DesiredMode, HostMsg, RobotMsg};
+use crate::wire::{self, ArmCommand, ArmTelemetry, CommandMsg, DesiredMode, GripperCommand, GripperTelemetry, HostMsg, RobotMsg};
 
 // The tiro_v1 limit set, as sample INFO content.
 const TAU: [f32; 7] = [77.0, 77.0, 46.0, 46.0, 10.4, 10.4, 1.4];
@@ -35,6 +35,15 @@ fn sample_command() -> CommandMsg {
         desired: DesiredMode::Operate,
         left: sample_arm_command(0.5),
         right: sample_arm_command(-0.25),
+        left_gripper: GripperCommand {
+            target_position: 0.042,
+            target_velocity: -0.1,
+            target_acceleration: 2.5,
+            force: -12.0,
+            scale: 0.75,
+            stamp_us: 0xdead_beef,
+        },
+        right_gripper: GripperCommand::ZERO,
     }
 }
 
@@ -142,10 +151,11 @@ fn command_reserved_bytes_stay_zero() {
     // Bytes 8..12 carried the connection nonce before the connection model was
     // retired. They are reserved now: encode must zero them (a client that still
     // sets them is simply ignored). The length: 16 + 2 arm blocks of 144
-    // (angles, rates, accelerations, feedforward, scale, the stamp).
+    // (angles, rates, accelerations, feedforward, scale, the stamp) + 2
+    // gripper blocks of 24 (the same, for one axis).
     let mut buf = [0u8; wire::MAX_LEN];
     let n = wire::encode_command(&sample_command(), &mut buf).unwrap();
-    assert_eq!(n, 304);
+    assert_eq!(n, 352);
     assert_eq!(&buf[8..12], &[0, 0, 0, 0]);
     // A stale client's leftover nonce bytes parse to the SAME command.
     let mut legacy = buf;
@@ -174,6 +184,8 @@ fn telemetry_info_ack_roundtrip() {
             torque_act: [1.4; 7],
         },
         calib_progress: 42,
+        left_gripper: GripperTelemetry { present: true, position: 0.031, velocity: -0.05, force_cmd: -20.0, force_act: -18.5 },
+        right_gripper: GripperTelemetry::NONE,
     };
     let n = wire::encode_telemetry(&t, &mut buf).unwrap();
     assert_eq!(n, wire::TELEMETRY_LEN);
@@ -265,7 +277,14 @@ const P: SessionParams = SessionParams {
 };
 
 fn cmd(seq: u32, desired: DesiredMode) -> CommandMsg {
-    CommandMsg { seq, desired, left: ArmCommand::ZERO, right: ArmCommand::ZERO }
+    CommandMsg {
+        seq,
+        desired,
+        left: ArmCommand::ZERO,
+        right: ArmCommand::ZERO,
+        left_gripper: GripperCommand::ZERO,
+        right_gripper: GripperCommand::ZERO,
+    }
 }
 
 /// Feed one command + one tick (the nominal 1:1 cadence of the tests).
@@ -738,6 +757,8 @@ fn telem_with_event(evt_seq: u32, evt_code: u8, evt_detail: u16) -> wire::Teleme
         left: ArmTelemetry::ZERO,
         right: ArmTelemetry::ZERO,
         calib_progress: 0,
+        left_gripper: GripperTelemetry::NONE,
+        right_gripper: GripperTelemetry::NONE,
     }
 }
 
@@ -814,7 +835,7 @@ mod drive_service {
         assert_eq!(wire::parse_host(&buf[..n]), Some(HostMsg::DriveService(m)));
         // Wrong length, arm, drive or op: dropped whole.
         assert_eq!(wire::parse_host(&buf[..n - 1]), None);
-        for (at, bad) in [(8, 2u8), (9, 0), (9, 8), (10, 5)] {
+        for (at, bad) in [(8, 2u8), (9, 0), (9, 9), (10, 5)] {
             let mut b = buf;
             b[at] = bad;
             assert_eq!(wire::parse_host(&b[..n]), None, "byte {at} = {bad}");
