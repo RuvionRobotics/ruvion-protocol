@@ -36,7 +36,7 @@ The protocol version is `MAJOR.MINOR`.
 | Version | Content |
 |---|---|
 | 1.0 | COMMAND, TELEMETRY, QUERY → INFO, SESSION_CONFIG → CONFIG_ACK; optional DRIVE_SERVICE → SERVICE_ACK (`CAP_DRIVE_SERVICE`), URDF_READ → URDF_CHUNK (`CAP_URDF_READ`) |
-| 1.1 | optional FIRMWARE_WRITE, FIRMWARE_APPLY → FIRMWARE_ACK (`CAP_FIRMWARE_UPDATE`) |
+| 1.1 | optional FIRMWARE_WRITE, FIRMWARE_APPLY → FIRMWARE_ACK (`CAP_FIRMWARE_UPDATE`); DRIVE_SERVICE op 5 UPDATE_FIRMWARE (`CAP_DRIVE_FIRMWARE`), OPERATE_REJECTED bit 32 |
 
 ## 2. Transport
 
@@ -208,7 +208,7 @@ INFO:
 | 4 | token | u32, echoed |
 | 8 | protocol_minor | u8 (MAJOR is the header byte) |
 | 9 | reserved | 1 B |
-| 10 | capabilities | u16: b0 `CAP_DRIVE_SERVICE`, b1 `CAP_URDF_READ`, b2 `CAP_FIRMWARE_UPDATE` |
+| 10 | capabilities | u16: b0 `CAP_DRIVE_SERVICE`, b1 `CAP_URDF_READ`, b2 `CAP_FIRMWARE_UPDATE`, b3 `CAP_DRIVE_FIRMWARE` |
 | 12 | state, state_flags | u8, u8 (as in TELEMETRY) |
 | 14 | fault_bits | u16 |
 | 16 | build_id | u32, firmware build |
@@ -296,6 +296,7 @@ DRIVE_SERVICE:
 | 2 | CALIBRATE_ENCODERS | Calibrates the encoders, keeping the stored motor parameters — what an assembled joint can do. **The drive moves**: a direct drive into both of its end stops, a geared drive at least one motor revolution each way. |
 | 3 | CALIBRATE_MOTOR | Full calibration, motor parameters included. **The drive moves**, further and faster; meant for a free shaft. |
 | 4 | ABORT | Stops the running job on this drive at once (the drive is restarted). |
+| 5 | UPDATE_FIRMWARE | Puts the firmware the robot carries for this drive on it, unless it runs it already, and checks the drive runs it after its restart. Only on robots with `CAP_DRIVE_FIRMWARE` (1.1). **Nothing moves**; the drive restarts. |
 
 The protocol cannot know whether the travel a calibration needs is free. Making
 sure of that is up to whoever starts it.
@@ -316,10 +317,17 @@ SERVICE_ACK:
 `reason` for *refused*: 1 robot not Idle or a fault is latched, 2 busy (another job
 is running), 3 no such drive or it does not answer, 4 the drive cannot be zeroed or
 calibrated over its bus (a robot may offer the services for some drives only, e.g.
-one arm's). For *failed*: 1 timeout,
+one arm's), 5 the drive runs other firmware than the robot carries for it (ZERO and
+the calibrations wait for UPDATE_FIRMWARE). For *failed*: 1 timeout,
 2 drive fault (code in `drive_error`), 3 not stored (after ZERO the drive does not
 read ~0; after a calibration the drive rejected it on its re-check), 4 the host
-went silent, 5 the drive is uncalibrated (ZERO needs a calibrated drive).
+went silent, 5 the drive is uncalibrated (ZERO needs a calibrated drive), 6 the drive
+did not take the firmware, or does not run it after its restart.
+
+A robot with `CAP_DRIVE_FIRMWARE` carries the firmware for each of its drives and
+checks what every drive runs when it finds it. A drive that runs another firmware
+keeps the robot from energising (OPERATE_REJECTED bit 32) until UPDATE_FIRMWARE has
+put the right one on it; the robot does not update a drive on its own.
 
 Rules:
 
@@ -511,7 +519,7 @@ b3 sensor, b4 calibration flash, b5 watchdog.
 | 3 | FAULT_CLEARED | |
 | 4 | CALIB_DONE | |
 | 5 | CALIB_FAILED | 1 stream lost, 2 fit rejected, 3 flash, 4 aborted by the host, 6 already calibrated this power cycle |
-| 6 | OPERATE_REJECTED | bits: 1 no calibration, 2 bus, 8 fault latched, 16 drive service running |
+| 6 | OPERATE_REJECTED | bits: 1 no calibration, 2 bus, 8 fault latched, 16 drive service running, 32 a drive runs other firmware than the robot carries for it (1.1) |
 | 7 | CONFIG_APPLIED | |
 | 8 | CONFIG_REJECTED | |
 

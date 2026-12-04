@@ -908,9 +908,15 @@ mod drive_service {
         let n = wire::encode_drive_service(&m, &mut buf).unwrap();
         assert_eq!(n, wire::DRIVE_SERVICE_LEN);
         assert_eq!(wire::parse_host(&buf[..n]), Some(HostMsg::DriveService(m)));
+        // UPDATE_FIRMWARE (1.1) is op 5.
+        let mut update = [0u8; wire::MAX_LEN];
+        let k = wire::encode_drive_service(&DriveServiceMsg { op: ServiceOp::UpdateFirmware, ..m }, &mut update).unwrap();
+        assert_eq!(update[10], 5);
+        assert!(matches!(wire::parse_host(&update[..k]), Some(HostMsg::DriveService(d)) if d.op == ServiceOp::UpdateFirmware));
+        assert!(!ServiceOp::UpdateFirmware.moves());
         // Wrong length, arm, drive or op: dropped whole.
         assert_eq!(wire::parse_host(&buf[..n - 1]), None);
-        for (at, bad) in [(8, 2u8), (9, 0), (9, 9), (10, 5)] {
+        for (at, bad) in [(8, 2u8), (9, 0), (9, 9), (10, 6)] {
             let mut b = buf;
             b[at] = bad;
             assert_eq!(wire::parse_host(&b[..n]), None, "byte {at} = {bad}");
@@ -1020,6 +1026,22 @@ mod drive_service {
         d.on_request(&req(2, 3, ServiceOp::Zero), OK, 0);
         assert_eq!(d.tick(10 * SILENCE), None, "a zero does not move; nothing to watch");
         assert!(d.busy());
+    }
+
+    #[test]
+    fn the_session_does_not_energise_a_drive_on_other_firmware() {
+        let mut s = Session::new(P);
+        let mut seq = 0;
+        arm(&mut s, &mut seq);
+        let stale = TickStatus { drive_firmware_ok: false, ..TickStatus::NOMINAL };
+        for _ in 0..P.stable_steps + 5 {
+            assert_ne!(feed(&mut s, &mut seq, DesiredMode::Operate, &stale), Action::Enable);
+        }
+        let (_, code, detail) = s.event();
+        assert_eq!(code, wire::EVT_OPERATE_REJECTED);
+        assert!(detail & wire::REJ_DRIVE_FIRMWARE != 0);
+        let enabled = (0..3).any(|_| feed(&mut s, &mut seq, DesiredMode::Operate, &TickStatus::NOMINAL) == Action::Enable);
+        assert!(enabled, "updated, the next attempt passes");
     }
 
     #[test]

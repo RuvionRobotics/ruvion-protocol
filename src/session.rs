@@ -15,7 +15,7 @@ use super::wire::{
     CommandMsg, DesiredMode, CALIB_FAIL_ABORTED, CALIB_FAIL_STREAM, EVT_CALIB_DONE,
     EVT_CALIB_FAILED, EVT_FAULT_CLEARED, EVT_FAULT_LATCHED, EVT_NONE, EVT_OPERATE_REJECTED,
     EVT_WATCHDOG_TRIPPED, FAULT_WATCHDOG, FLAG_BUS_HEALTHY, FLAG_CALIB_PRESENT, FLAG_FAULT_LATCHED,
-    FLAG_HOLDING, FLAG_STOPPING, REJ_BUS, REJ_FAULT_LATCHED, REJ_NO_CALIB, REJ_SERVICE,
+    FLAG_HOLDING, FLAG_STOPPING, REJ_BUS, REJ_DRIVE_FIRMWARE, REJ_FAULT_LATCHED, REJ_NO_CALIB, REJ_SERVICE,
 };
 
 /// Session timing/thresholds, in control ticks (2 kHz on the robot).
@@ -98,6 +98,10 @@ pub struct TickStatus {
     /// [`ServiceDesk::busy`](super::ServiceDesk::busy). The arm must not be
     /// energised meanwhile.
     pub service_running: bool,
+    /// Every drive runs the firmware the robot carries for it (true on a robot
+    /// that carries none). A drive that runs another keeps the arm from being
+    /// energised until DRIVE_SERVICE UPDATE_FIRMWARE has put the right one on it.
+    pub drive_firmware_ok: bool,
 }
 
 impl TickStatus {
@@ -111,6 +115,7 @@ impl TickStatus {
         arm_stopped: false,
         calib_result: None,
         service_running: false,
+        drive_firmware_ok: true,
     };
 }
 
@@ -276,6 +281,9 @@ impl Session {
         }
         if s.service_running {
             rej |= REJ_SERVICE;
+        }
+        if !s.drive_firmware_ok {
+            rej |= REJ_DRIVE_FIRMWARE;
         }
         // A calibration is only required for what actually USES it: the gravity
         // feedforward. With `gravity_comp` off (pure torque mode) the fit is never

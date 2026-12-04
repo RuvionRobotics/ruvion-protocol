@@ -83,6 +83,7 @@ fn usage() -> ExitCode {
          \x20 calibrate-encoders <arm> <drive> --yes   the drive moves\n\
          \x20 calibrate-motor <arm> <drive> --yes      the drive moves, for a free shaft\n\
          \x20 abort <left|right> <1..7>          stop the running job on that drive\n\
+         \x20 update-firmware <left|right> <1..8> the robot's firmware for that drive (8: gripper)\n\
          \x20 move <arm> <joint 1..7> <deg> [--scale s] [--speed deg/s] [--repeat n] [--log f.csv] --yes\n\
          \x20                                    energise, move one joint there and back\n\
          \x20 hold <arm> [seconds] [--scale s] --yes\n\
@@ -183,14 +184,15 @@ fn main() -> ExitCode {
             _ => usage(),
         },
         "watch" => watch(&robot),
-        "status" | "zero" | "calibrate-encoders" | "calibrate-motor" | "abort" => {
+        "status" | "zero" | "calibrate-encoders" | "calibrate-motor" | "abort" | "update-firmware" => {
             let (Some(arm), Some(drive)) = (
                 args.get(1).and_then(|a| arm(a)),
                 args.get(2).and_then(|d| d.parse().ok()),
             ) else {
                 return usage();
             };
-            if !(1..=7).contains(&drive) {
+            // 8 is the arm's gripper.
+            if !(1..=8).contains(&drive) {
                 return usage();
             }
             let op = match command.as_str() {
@@ -198,6 +200,7 @@ fn main() -> ExitCode {
                 "zero" => ServiceOp::Zero,
                 "calibrate-encoders" => ServiceOp::CalibrateEncoders,
                 "calibrate-motor" => ServiceOp::CalibrateMotor,
+                "update-firmware" => ServiceOp::UpdateFirmware,
                 _ => ServiceOp::Abort,
             };
             if op.moves() && !yes {
@@ -379,6 +382,7 @@ fn info(robot: &Robot) -> ExitCode {
         (wire::CAP_DRIVE_SERVICE, "drive service"),
         (wire::CAP_URDF_READ, "URDF read"),
         (wire::CAP_FIRMWARE_UPDATE, "firmware update"),
+        (wire::CAP_DRIVE_FIRMWARE, "drive firmware"),
     ]
         .into_iter()
         .filter(|&(bit, _)| i.capabilities & bit != 0)
@@ -550,6 +554,7 @@ fn describe(a: &ServiceAckMsg) -> String {
                 wire::SVC_FAIL_NOT_STORED => "not stored",
                 wire::SVC_FAIL_HOST_SILENT => "host went silent",
                 wire::SVC_FAIL_UNCALIBRATED => "drive is uncalibrated",
+                wire::SVC_FAIL_FIRMWARE => "the drive did not take the firmware, or does not run it after its restart",
                 _ => "unknown reason",
             }
         ),
@@ -560,6 +565,7 @@ fn describe(a: &ServiceAckMsg) -> String {
                 wire::SVC_REFUSE_BUSY => "another job is running",
                 wire::SVC_REFUSE_NO_DRIVE => "no such drive, or it does not answer",
                 wire::SVC_REFUSE_UNSUPPORTED => "this drive cannot be zeroed or calibrated over its bus",
+                wire::SVC_REFUSE_FIRMWARE => "the drive runs other firmware than the robot carries for it: update-firmware first",
                 _ => "unknown reason",
             }
         ),

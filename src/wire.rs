@@ -74,6 +74,9 @@ pub const CAP_URDF_READ: u16 = 1 << 1;
 /// FIRMWARE_WRITE / FIRMWARE_APPLY: the robot takes a new firmware over the
 /// link, for itself (drive [`FIRMWARE_ROBOT`]).
 pub const CAP_FIRMWARE_UPDATE: u16 = 1 << 2;
+/// DRIVE_SERVICE UPDATE_FIRMWARE: the robot carries its drives' firmware and
+/// puts it on a drive that runs another.
+pub const CAP_DRIVE_FIRMWARE: u16 = 1 << 3;
 
 // TELEMETRY state_flags bits.
 pub const FLAG_STOPPING: u8 = 1 << 0;
@@ -127,6 +130,9 @@ pub const REJ_BUS: u16 = 1 << 1;
 pub const REJ_FAULT_LATCHED: u16 = 1 << 3;
 /// A drive service (zero/calibration of one drive) is running.
 pub const REJ_SERVICE: u16 = 1 << 4;
+/// A drive runs other firmware than the robot carries for it: DRIVE_SERVICE
+/// UPDATE_FIRMWARE puts the right one on it.
+pub const REJ_DRIVE_FIRMWARE: u16 = 1 << 5;
 
 // CONFIG_ACK status codes.
 pub const CONFIG_OK: u8 = 0;
@@ -156,6 +162,9 @@ pub const SVC_REFUSE_NO_DRIVE: u8 = 3;
 /// robot that offers drive services for some of its drives, e.g. one arm on a
 /// bus that has them and one on a bus that has not).
 pub const SVC_REFUSE_UNSUPPORTED: u8 = 4;
+/// The drive runs other firmware than the robot carries for it: ZERO and the
+/// calibrations wait for UPDATE_FIRMWARE.
+pub const SVC_REFUSE_FIRMWARE: u8 = 5;
 
 // SERVICE_ACK reason codes, for SVC_FAILED.
 pub const SVC_FAIL_TIMEOUT: u8 = 1;
@@ -168,6 +177,9 @@ pub const SVC_FAIL_NOT_STORED: u8 = 3;
 pub const SVC_FAIL_HOST_SILENT: u8 = 4;
 /// The drive has no calibration; ZERO needs a calibrated drive.
 pub const SVC_FAIL_UNCALIBRATED: u8 = 5;
+/// UPDATE_FIRMWARE: the drive did not take the firmware, or does not run it
+/// after its restart (it went back to the one before).
+pub const SVC_FAIL_FIRMWARE: u8 = 6;
 
 /// The host's declared mode — carried in EVERY command (desired-state pattern:
 /// idempotent, so packet loss needs no acknowledgement; the stream is the retry).
@@ -349,6 +361,10 @@ pub enum ServiceOp {
     CalibrateMotor,
     /// Stop the running job on this drive now (the drive is restarted).
     Abort,
+    /// Put the firmware the robot carries for this drive on it, unless it runs
+    /// it already, and check it runs it after its restart. Only on robots with
+    /// [`CAP_DRIVE_FIRMWARE`]. Nothing moves; the drive restarts.
+    UpdateFirmware,
 }
 
 impl ServiceOp {
@@ -359,6 +375,7 @@ impl ServiceOp {
             Self::CalibrateEncoders => 2,
             Self::CalibrateMotor => 3,
             Self::Abort => 4,
+            Self::UpdateFirmware => 5,
         }
     }
 
@@ -369,6 +386,7 @@ impl ServiceOp {
             2 => Self::CalibrateEncoders,
             3 => Self::CalibrateMotor,
             4 => Self::Abort,
+            5 => Self::UpdateFirmware,
             _ => return None,
         })
     }
