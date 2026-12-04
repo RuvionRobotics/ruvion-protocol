@@ -182,6 +182,11 @@ fn firmware_write_apply_ack_roundtrip() {
     assert_eq!(n, wire::FIRMWARE_APPLY_LEN);
     assert_eq!(wire::parse_host(&buf[..n]), Some(HostMsg::FirmwareApply(a)));
 
+    let c = wire::FirmwareConfirmMsg { token: 43, arm: crate::Arm::Left, drive: 0, build_id: 0xac56_b374 };
+    let n = wire::encode_firmware_confirm(&c, &mut buf).unwrap();
+    assert_eq!(n, wire::FIRMWARE_CONFIRM_LEN);
+    assert_eq!(wire::parse_host(&buf[..n]), Some(HostMsg::FirmwareConfirm(c)));
+
     let k = wire::FirmwareAckMsg {
         token: 42,
         arm: crate::Arm::Left,

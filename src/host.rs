@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::client::{CalibFail, ClientCore, Event, Reject};
 use super::session::Mode;
 use super::wire::{
-    FirmwareAckMsg, FirmwareApplyMsg, FirmwareWriteMsg,
+    FirmwareAckMsg, FirmwareApplyMsg, FirmwareConfirmMsg, FirmwareWriteMsg,
     self, ArmCommand, ArmTelemetry, GripperCommand, GripperTelemetry, ConfigAckMsg, DesiredMode, DriveServiceMsg, InfoMsg, QueryMsg,
     RobotMsg, ServiceAckMsg, ServiceOp, SessionConfigMsg, TelemetryMsg, UrdfChunkMsg, UrdfReadMsg,
 };
@@ -90,6 +90,9 @@ impl core::fmt::Display for HostError {
                 }
                 if r.service_running() {
                     write!(f, " drive-service-running")?;
+                }
+                if r.drive_firmware() {
+                    write!(f, " drive-firmware")?;
                 }
                 Ok(())
             }
@@ -300,7 +303,24 @@ impl Robot {
             std::thread::spawn(move || tx_loop(&sh))
         };
         robot.threads.push(tx);
+        // A firmware on trial stays once its host has heard it and told it so. Having read its
+        // INFO is having heard it; whether it then hears this is the other half.
+        if info.state_flags & wire::FLAG_TRIAL != 0 {
+            robot.confirm_firmware(info.build_id)?;
+        }
         Ok(robot)
+    }
+
+    /// Tells the robot that the firmware it runs, `build_id` as its INFO
+    /// reports it, stays. A robot whose new firmware is on trial
+    /// ([`wire::FLAG_TRIAL`]) goes back to the one before without this;
+    /// [`Robot::connect`] sends it by itself. Returns the answer:
+    /// FW_CONFIRMED, or a refusal when the robot runs another build.
+    pub fn confirm_firmware(&self, build_id: u32) -> Result<FirmwareAckMsg, HostError> {
+        self.firmware_round_trip(|token, buf| {
+            let m = FirmwareConfirmMsg { token, arm: Arm::Left, drive: wire::FIRMWARE_ROBOT, build_id };
+            wire::encode_firmware_confirm(&m, buf)
+        })
     }
 
     /// The robot's URDF, read chunk by chunk (each token-matched and retried
@@ -365,7 +385,8 @@ impl Robot {
     /// Returns the last answer: FW_APPLYING when the robot restarts into the
     /// image. A refusal or failure is an answer too, not an error; look at its
     /// `status` and `reason`. Whether the new firmware then runs, its
-    /// `build_id` in INFO says once the robot is back. `Err` only for
+    /// `build_id` in INFO says once the robot is back; it runs on trial until
+    /// a [`Robot::connect`] has confirmed it. `Err` only for
     /// transport: no answer for [`FIRMWARE_PATIENCE`].
     pub fn update_firmware(
         &self,

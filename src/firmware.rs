@@ -9,12 +9,19 @@
 //! `received` bytes, and a repeat changes nothing. A piece of another image —
 //! another `total_len` or `image_crc` — starts that one over, from offset 0.
 //! Once the last byte is in, the robot checks the CRC of what it stored, read
-//! back, not of what it received.
+//! back, not of what it received, and that what it stored is firmware for
+//! the target at all ([`ImageStore::fits`]).
+//!
+//! The image a FIRMWARE_APPLY starts runs on trial, which INFO says
+//! ([`crate::wire::FLAG_TRIAL`]). It stays once the host, having read that
+//! INFO, sends FIRMWARE_CONFIRM with the build it read ([`confirm`]). How a
+//! robot goes back to the firmware before when that does not come is its own
+//! business.
 
 use crate::wire::{
-    FIRMWARE_CHUNK_MAX, FW_COMPLETE, FW_FAIL_CRC, FW_FAIL_FLASH, FW_FAILED, FW_NONE, FW_RECEIVING,
-    FW_REFUSE_INCOMPLETE, FW_REFUSE_NOT_IDLE, FW_REFUSE_OUT_OF_ORDER, FW_REFUSE_TOO_LARGE, FW_REFUSED,
-    FirmwareAckMsg, FirmwareApplyMsg, FirmwareWriteMsg,
+    FIRMWARE_CHUNK_MAX, FW_COMPLETE, FW_CONFIRMED, FW_FAIL_CRC, FW_FAIL_FLASH, FW_FAIL_IMAGE, FW_FAILED, FW_NONE,
+    FW_RECEIVING, FW_REFUSE_BUILD, FW_REFUSE_INCOMPLETE, FW_REFUSE_NOT_IDLE, FW_REFUSE_OUT_OF_ORDER,
+    FW_REFUSE_TOO_LARGE, FW_REFUSED, FirmwareAckMsg, FirmwareApplyMsg, FirmwareConfirmMsg, FirmwareWriteMsg,
 };
 
 /// Where a robot keeps an image while it arrives: for a controller, the flash
@@ -30,6 +37,30 @@ pub trait ImageStore {
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), ()>;
     /// [`crate::wire::firmware_crc`] of the first `len` bytes as stored.
     fn crc(&mut self, len: u32) -> u32;
+    /// Whether the first `len` bytes as stored are firmware for this target:
+    /// asked once their CRC is right, before the image may be applied. A CRC
+    /// only says the bytes arrived.
+    fn fits(&mut self, len: u32) -> bool;
+}
+
+/// The answer to a FIRMWARE_CONFIRM for the robot's own firmware, which runs
+/// build `running`, and whether a trial ends with it: true when the message
+/// names that build and the firmware is on trial. The robot then makes the
+/// firmware stay before it sends the answer; if that fails it answers
+/// FW_FAILED with FW_FAIL_FLASH instead.
+pub fn confirm(m: &FirmwareConfirmMsg, running: u32, on_trial: bool) -> (FirmwareAckMsg, bool) {
+    let named = m.build_id == running;
+    let ack = FirmwareAckMsg {
+        token: m.token,
+        arm: m.arm,
+        drive: m.drive,
+        status: if named { FW_CONFIRMED } else { FW_REFUSED },
+        reason: if named { 0 } else { FW_REFUSE_BUILD },
+        received: 0,
+        total_len: 0,
+        image_crc: 0,
+    };
+    (ack, named && on_trial)
 }
 
 /// One image arriving, or none.
@@ -94,11 +125,14 @@ impl FirmwareReceiver {
         } else {
             image.received = end;
             if end == image.total_len {
-                if store.crc(end) == image.image_crc {
-                    image.status = FW_COMPLETE;
-                } else {
+                if store.crc(end) != image.image_crc {
                     image.status = FW_FAILED;
                     image.reason = FW_FAIL_CRC;
+                } else if !store.fits(end) {
+                    image.status = FW_FAILED;
+                    image.reason = FW_FAIL_IMAGE;
+                } else {
+                    image.status = FW_COMPLETE;
                 }
             }
         }
@@ -125,6 +159,13 @@ impl FirmwareReceiver {
     /// The answer for a target this robot cannot update.
     pub fn no_target(token: u32, arm: crate::Arm, drive: u8) -> FirmwareAckMsg {
         Self::new().refuse(token, arm, drive, crate::wire::FW_REFUSE_NO_TARGET)
+    }
+
+    /// The answer to a FIRMWARE_WRITE or FIRMWARE_APPLY while the firmware
+    /// that runs is on trial: it takes no other image, which would overwrite
+    /// the one it could still go back to.
+    pub fn on_trial(token: u32, arm: crate::Arm, drive: u8) -> FirmwareAckMsg {
+        Self::new().refuse(token, arm, drive, crate::wire::FW_REFUSE_TRIAL)
     }
 
     fn ack(&self, token: u32, arm: crate::Arm, drive: u8) -> FirmwareAckMsg {
@@ -167,11 +208,12 @@ mod tests {
         bytes: [u8; 4096],
         fail_write_at: Option<u32>,
         writes: u32,
+        foreign: bool,
     }
 
     impl Ram {
         fn new() -> Self {
-            Self { bytes: [0xFF; 4096], fail_write_at: None, writes: 0 }
+            Self { bytes: [0xFF; 4096], fail_write_at: None, writes: 0, foreign: false }
         }
     }
 
@@ -193,6 +235,9 @@ mod tests {
         }
         fn crc(&mut self, len: u32) -> u32 {
             firmware_crc(&self.bytes[..len as usize])
+        }
+        fn fits(&mut self, _: u32) -> bool {
+            !self.foreign
         }
     }
 
@@ -283,6 +328,26 @@ mod tests {
         assert_eq!((ack.status, ack.reason), (FW_FAILED, FW_FAIL_CRC));
         assert!(!rx.apply(&FirmwareApplyMsg { image_crc: lying.image_crc, ..apply_msg(&img) }, true).1);
         assert_eq!(send(&mut rx, &mut ram, &img).status, FW_COMPLETE);
+    }
+
+    #[test]
+    fn what_is_not_firmware_for_the_target_cannot_be_applied() {
+        let (mut rx, mut ram, img) = (FirmwareReceiver::new(), Ram::new(), image(1500));
+        ram.foreign = true;
+        let ack = send(&mut rx, &mut ram, &img);
+        assert_eq!((ack.status, ack.reason), (FW_FAILED, FW_FAIL_IMAGE));
+        assert!(!rx.apply(&apply_msg(&img), true).1);
+    }
+
+    #[test]
+    fn a_trial_ends_only_when_the_running_build_is_named() {
+        let m = FirmwareConfirmMsg { token: 3, arm: Arm::Left, drive: FIRMWARE_ROBOT, build_id: 0xac56_b374 };
+        let (ack, ends) = confirm(&m, 0xac56_b374, true);
+        assert_eq!((ack.status, ack.token, ends), (FW_CONFIRMED, 3, true));
+        // Not on trial: it stays as it did, and says so.
+        assert_eq!(confirm(&m, 0xac56_b374, false), (ack, false));
+        let (ack, ends) = confirm(&m, 0x1234_5678, true);
+        assert_eq!((ack.status, ack.reason, ends), (FW_REFUSED, FW_REFUSE_BUILD, false));
     }
 
     #[test]

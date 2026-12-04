@@ -64,6 +64,10 @@ impl Reject {
     pub fn service_running(self) -> bool {
         self.0 & wire::REJ_SERVICE != 0
     }
+    /// A drive runs other firmware than the robot carries for it, or has not said which.
+    pub fn drive_firmware(self) -> bool {
+        self.0 & wire::REJ_DRIVE_FIRMWARE != 0
+    }
 }
 
 /// A deduplicated, decoded protocol event (TELEMETRY's latest-only channel).

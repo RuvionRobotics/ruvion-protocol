@@ -31,6 +31,9 @@ pub const MSG_FIRMWARE_WRITE: u8 = 0x07;
 /// Start the firmware image that has arrived whole. Only with
 /// [`CAP_FIRMWARE_UPDATE`].
 pub const MSG_FIRMWARE_APPLY: u8 = 0x08;
+/// The firmware that runs on trial stays: the host has heard it. Only with
+/// [`CAP_FIRMWARE_UPDATE`].
+pub const MSG_FIRMWARE_CONFIRM: u8 = 0x09;
 pub const MSG_TELEMETRY: u8 = 0x81;
 pub const MSG_INFO: u8 = 0x82;
 pub const MSG_CONFIG_ACK: u8 = 0x83;
@@ -60,6 +63,7 @@ pub const FIRMWARE_WRITE_HEADER_LEN: usize = 24;
 /// The most image bytes one FIRMWARE_WRITE carries.
 pub const FIRMWARE_CHUNK_MAX: usize = 1024;
 pub const FIRMWARE_APPLY_LEN: usize = 20;
+pub const FIRMWARE_CONFIRM_LEN: usize = 16;
 pub const FIRMWARE_ACK_LEN: usize = 24;
 /// The longest datagram either side sends: a full FIRMWARE_WRITE.
 pub const MAX_LEN: usize = FIRMWARE_WRITE_HEADER_LEN + FIRMWARE_CHUNK_MAX;
@@ -85,6 +89,10 @@ pub const FLAG_CALIB_PRESENT: u8 = 1 << 2;
 pub const FLAG_BUS_HEALTHY: u8 = 1 << 3;
 /// Operating, but the stream is in a gap: the arm stopped following and holds.
 pub const FLAG_HOLDING: u8 = 1 << 4;
+/// The robot's firmware came with an update and runs on trial: it stays once
+/// the host confirms it (FIRMWARE_CONFIRM), and the robot goes back to the
+/// firmware before if that does not come.
+pub const FLAG_TRIAL: u8 = 1 << 5;
 // b4 is FREE (it carried the retired stiffness governor's `gain_governed`).
 
 // Fault-cause bits (TELEMETRY/INFO `fault_bits`; latched until acknowledged).
@@ -324,6 +332,9 @@ pub const FW_REFUSED: u8 = 4;
 /// Taken, but it went wrong; `reason` says how. The image is gone and has to
 /// be sent again from its start.
 pub const FW_FAILED: u8 = 5;
+/// The answer to FIRMWARE_CONFIRM: the firmware that runs stays, from now on
+/// or as it did already.
+pub const FW_CONFIRMED: u8 = 6;
 
 // FIRMWARE_ACK reason for REFUSED.
 /// Firmware is only taken and applied in Idle with no drive service running.
@@ -337,12 +348,20 @@ pub const FW_REFUSE_TOO_LARGE: u8 = 3;
 pub const FW_REFUSE_OUT_OF_ORDER: u8 = 4;
 /// FIRMWARE_APPLY for an image that has not arrived whole (or another one).
 pub const FW_REFUSE_INCOMPLETE: u8 = 5;
+/// FIRMWARE_CONFIRM names another build than the one that runs.
+pub const FW_REFUSE_BUILD: u8 = 6;
+/// The firmware that runs is on trial: no other image before it is confirmed
+/// or given up, since that would overwrite the one to go back to.
+pub const FW_REFUSE_TRIAL: u8 = 7;
 
 // FIRMWARE_ACK reason for FAILED.
 /// All bytes arrived, but their CRC is not the one announced.
 pub const FW_FAIL_CRC: u8 = 1;
 /// Writing it to flash failed.
 pub const FW_FAIL_FLASH: u8 = 2;
+/// All bytes arrived and their CRC is right, but they are not firmware for
+/// this target.
+pub const FW_FAIL_IMAGE: u8 = 3;
 
 /// What a DRIVE_SERVICE asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,7 +513,20 @@ pub struct FirmwareApplyMsg {
     pub image_crc: u32,
 }
 
-/// The robot's answer to FIRMWARE_WRITE and FIRMWARE_APPLY.
+/// The firmware that runs, `build_id` as INFO reports it, stays. A robot whose
+/// new firmware runs on trial ([`FLAG_TRIAL`]) goes back to the one before
+/// unless it is told this: so a firmware stays only when the host has heard
+/// it and it has heard the host.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FirmwareConfirmMsg {
+    pub token: u32,
+    pub arm: Arm,
+    /// [`FIRMWARE_ROBOT`]: a robot confirms its drives itself.
+    pub drive: u8,
+    pub build_id: u32,
+}
+
+/// The robot's answer to FIRMWARE_WRITE, FIRMWARE_APPLY and FIRMWARE_CONFIRM.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FirmwareAckMsg {
     pub token: u32,
@@ -536,6 +568,7 @@ pub enum HostMsg {
     DriveService(DriveServiceMsg),
     UrdfRead(UrdfReadMsg),
     FirmwareApply(FirmwareApplyMsg),
+    FirmwareConfirm(FirmwareConfirmMsg),
 }
 
 /// One arm's share of a TELEMETRY.
@@ -861,6 +894,14 @@ pub fn parse_host(buf: &[u8]) -> Option<HostMsg> {
             total_len: u32_at(buf, 12),
             image_crc: u32_at(buf, 16),
         })),
+        MSG_FIRMWARE_CONFIRM if buf.len() == FIRMWARE_CONFIRM_LEN => {
+            Some(HostMsg::FirmwareConfirm(FirmwareConfirmMsg {
+                token: u32_at(buf, 4),
+                arm: Arm::from_index(buf[8])?,
+                drive: firmware_target(buf[9])?,
+                build_id: u32_at(buf, 12),
+            }))
+        }
         _ => None,
     }
 }
@@ -1186,6 +1227,19 @@ pub fn encode_firmware_apply(m: &FirmwareApplyMsg, out: &mut [u8]) -> Option<usi
     put_u32(b, 12, m.total_len);
     put_u32(b, 16, m.image_crc);
     Some(FIRMWARE_APPLY_LEN)
+}
+
+/// FIRMWARE_CONFIRM (16 B): header, token u32 @4, arm @8, drive @9, reserved
+/// @10..12, build_id u32 @12.
+pub fn encode_firmware_confirm(m: &FirmwareConfirmMsg, out: &mut [u8]) -> Option<usize> {
+    let b = out.get_mut(..FIRMWARE_CONFIRM_LEN)?;
+    b.fill(0);
+    put_header(b, MSG_FIRMWARE_CONFIRM);
+    put_u32(b, 4, m.token);
+    b[8] = m.arm.index();
+    b[9] = m.drive;
+    put_u32(b, 12, m.build_id);
+    Some(FIRMWARE_CONFIRM_LEN)
 }
 
 /// FIRMWARE_ACK (24 B): header, token u32 @4, arm @8, drive @9, status @10,

@@ -36,7 +36,7 @@ The protocol version is `MAJOR.MINOR`.
 | Version | Content |
 |---|---|
 | 1.0 | COMMAND, TELEMETRY, QUERY → INFO, SESSION_CONFIG → CONFIG_ACK; optional DRIVE_SERVICE → SERVICE_ACK (`CAP_DRIVE_SERVICE`), URDF_READ → URDF_CHUNK (`CAP_URDF_READ`) |
-| 1.1 | optional FIRMWARE_WRITE, FIRMWARE_APPLY → FIRMWARE_ACK (`CAP_FIRMWARE_UPDATE`); DRIVE_SERVICE op 5 UPDATE_FIRMWARE (`CAP_DRIVE_FIRMWARE`), OPERATE_REJECTED bit 32 |
+| 1.1 | optional FIRMWARE_WRITE, FIRMWARE_APPLY, FIRMWARE_CONFIRM → FIRMWARE_ACK (`CAP_FIRMWARE_UPDATE`), `state_flags` b5 on trial; DRIVE_SERVICE op 5 UPDATE_FIRMWARE (`CAP_DRIVE_FIRMWARE`), OPERATE_REJECTED bit 32 |
 
 ## 2. Transport
 
@@ -48,8 +48,8 @@ The protocol version is `MAJOR.MINOR`.
     Mode changes ride in every COMMAND as `desired_mode`, events ride in every
     TELEMETRY, so nothing depends on a single datagram arriving.
   - **Request / response** — QUERY → INFO, SESSION_CONFIG → CONFIG_ACK,
-    DRIVE_SERVICE → SERVICE_ACK, URDF_READ → URDF_CHUNK, FIRMWARE_WRITE and
-    FIRMWARE_APPLY → FIRMWARE_ACK. Each request carries a `token` that the answer
+    DRIVE_SERVICE → SERVICE_ACK, URDF_READ → URDF_CHUNK, FIRMWARE_WRITE,
+    FIRMWARE_APPLY and FIRMWARE_CONFIRM → FIRMWARE_ACK. Each request carries a `token` that the answer
     echoes. Requests are idempotent: the **host repeats** a request until the
     answer arrives (suggested: every 50 ms). The robot answers to the sender.
 - **Rate.** The stream period is set by SESSION_CONFIG as `stream_divider`, in
@@ -81,6 +81,7 @@ Common header, 4 bytes: `magic[2] = "LG"`, `version u8` (= MAJOR = 1),
 | 0x06 URDF_READ | host → robot | 12 |
 | 0x07 FIRMWARE_WRITE | host → robot | 25 .. 1048 |
 | 0x08 FIRMWARE_APPLY | host → robot | 20 |
+| 0x09 FIRMWARE_CONFIRM | host → robot | 16 |
 | 0x81 TELEMETRY | robot → host | 287 |
 | 0x82 INFO | robot → host | 237 |
 | 0x83 CONFIG_ACK | robot → host | 23 |
@@ -169,7 +170,7 @@ stands. A gripper the arm does not have is ignored.
 |---|---|---|
 | 4 | tick | u32, the robot's 2 kHz clock |
 | 8 | state | u8: 0 Idle, 1 Operating, 2 Calibrating |
-| 9 | state_flags | u8: b0 stopping, b1 fault latched, b2 calibration present, b3 bus healthy, b4 holding (a gap in the stream, see the motion watchdog) |
+| 9 | state_flags | u8: b0 stopping, b1 fault latched, b2 calibration present, b3 bus healthy, b4 holding (a gap in the stream, see the motion watchdog), b5 the firmware runs on trial (1.1, see FIRMWARE_CONFIRM) |
 | 10 | fault_bits | u16, see §5 |
 | 12 | last_cmd_seq | u32, the last accepted COMMAND (the host measures its round trip from it) |
 | 16 | cmd_age_ticks | u16, ticks since that COMMAND |
@@ -377,7 +378,7 @@ between chunks the URDF changed during the read, and the host starts over. A
 lost chunk is asked for again; `urdf_hash` also lets a host keep a cached copy
 until the robot's URDF changes.
 
-### FIRMWARE_WRITE (0x07, 25 .. 1048 B), FIRMWARE_APPLY (0x08, 20 B) → FIRMWARE_ACK (0x87, 24 B)
+### FIRMWARE_WRITE (0x07, 25 .. 1048 B), FIRMWARE_APPLY (0x08, 20 B), FIRMWARE_CONFIRM (0x09, 16 B) → FIRMWARE_ACK (0x87, 24 B)
 
 Optional: only robots with `CAP_FIRMWARE_UPDATE` (protocol 1.1). A new firmware
 for the robot's controller, sent in pieces and then started. `drive` 0 names
@@ -400,13 +401,17 @@ FIRMWARE_WRITE:
 FIRMWARE_APPLY: `token u32` @4, `arm u8` @8, `drive u8` @9, reserved 2 B,
 `total_len u32` @12, `image_crc u32` @16 — the image to start.
 
-FIRMWARE_ACK, the answer to both:
+FIRMWARE_CONFIRM: `token u32` @4, `arm u8` @8, `drive u8` @9 (0, the
+controller), reserved 2 B, `build_id u32` @12 — the build the robot is to keep,
+as its INFO reports it.
+
+FIRMWARE_ACK, the answer to all three:
 
 | Offset | Field | Type |
 |---|---|---|
 | 4 | token | u32, echoed |
 | 8 | arm, drive | u8 ×2, echoed |
-| 10 | status | u8: 0 none, 1 receiving, 2 complete, 3 applying, 4 refused, 5 failed |
+| 10 | status | u8: 0 none, 1 receiving, 2 complete, 3 applying, 4 refused, 5 failed, 6 confirmed |
 | 11 | reason | u8, see below |
 | 12 | received | u32, bytes of the image that have arrived, all from its start |
 | 16 | total_len | u32, the image being received (0 with none) |
@@ -416,8 +421,11 @@ FIRMWARE_ACK, the answer to both:
 such target, 3 larger than the target has room for, 4 out of order (a piece past
 `received`, a piece other than the last shorter than 1024 bytes, or a new image
 that does not start at offset 0), 5 FIRMWARE_APPLY for an image that has not
-arrived whole. For *failed*: 1 the CRC of what was stored is not `image_crc`, 2
-writing it failed. A failed image is sent again from offset 0.
+arrived whole, 6 FIRMWARE_CONFIRM names another build than the one that runs, 7
+the firmware that runs is on trial itself and takes no other image yet. For
+*failed*: 1 the CRC of what was stored is not `image_crc`, 2 writing the flash
+failed, 3 what arrived is not firmware for this target. A failed image is sent
+again from offset 0.
 
 Rules:
 
@@ -428,13 +436,24 @@ Rules:
   answer comes. The robot takes a piece only where the image so far ends, so a
   repeat changes nothing. A robot may take a few seconds to answer the first
   piece while it makes room.
-- When the last byte is in, the robot checks the CRC of what it stored and
+- When the last byte is in, the robot checks what it stored: its CRC, and that
+  it is firmware for the target at all (a CRC only says the bytes arrived). It
   answers *complete* or *failed*.
 - FIRMWARE_APPLY starts a complete image: the robot answers *applying*, then
-  restarts into it. Only from Idle. Until the new firmware has run for a while,
-  the robot keeps the one before and goes back to it if the new one does not come
-  up; whether the new one runs, INFO's `build_id` tells once the robot answers
-  again.
+  restarts into it. Only from Idle. The robot keeps the firmware before.
+- The new firmware runs **on trial**: INFO and TELEMETRY say so in `state_flags`
+  b5. It stays once the host, having read its INFO, sends FIRMWARE_CONFIRM with
+  the `build_id` it read, and the robot answers *confirmed*. So a firmware stays
+  only when it hears its host and is heard by it. A firmware not on trial
+  answers *confirmed* too and changes nothing. The reference host client
+  confirms whenever it connects to a robot that reports b5.
+- A firmware that is not confirmed is given up: the robot restarts it a few
+  times, then goes back to the firmware before (the reference controller after
+  three starts of 30 s each, whether the new firmware hung or ran unconfirmed,
+  and across a power cut too). Whether the new one runs, INFO's `build_id` tells
+  once the robot answers again.
+- On trial a robot takes no other image (*refused*, reason 7): that would
+  overwrite the firmware it could still go back to.
 
 ## 4. Session
 

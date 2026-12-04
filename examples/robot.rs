@@ -271,8 +271,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// How long `update` waits for the robot to answer again after it restarted.
-const UPDATE_RESTART: Duration = Duration::from_secs(30);
+/// How long `update` waits for the robot to answer again after it restarted: a new firmware
+/// that does not come up is tried three times, half a minute each, before the old one answers.
+const UPDATE_RESTART: Duration = Duration::from_secs(150);
 
 fn update(robot: &Robot, addr: &str, path: &str, expect: Option<u32>) -> ExitCode {
     let image = match std::fs::read(path) {
@@ -320,9 +321,13 @@ fn update(robot: &Robot, addr: &str, path: &str, expect: Option<u32>) -> ExitCod
             (wire::FW_REFUSED, wire::FW_REFUSE_NOT_IDLE) => "refused: the robot is not Idle, or a drive service runs",
             (wire::FW_REFUSED, wire::FW_REFUSE_NO_TARGET) => "refused: no such target",
             (wire::FW_REFUSED, wire::FW_REFUSE_TOO_LARGE) => "refused: larger than the robot has room for",
+            (wire::FW_REFUSED, wire::FW_REFUSE_TRIAL) => {
+                "refused: the robot's firmware is on trial itself; connect once to confirm it, or wait for it to go back"
+            }
             (wire::FW_REFUSED, _) => "refused",
             (wire::FW_FAILED, wire::FW_FAIL_CRC) => "failed: what the robot stored does not match the image's CRC",
             (wire::FW_FAILED, wire::FW_FAIL_FLASH) => "failed: writing the robot's flash",
+            (wire::FW_FAILED, wire::FW_FAIL_IMAGE) => "failed: this is not firmware for the robot's controller",
             _ => "not started",
         };
         eprintln!("{why} (status {}, reason {}, {} bytes in)", ack.status, ack.reason, ack.received);
@@ -331,7 +336,8 @@ fn update(robot: &Robot, addr: &str, path: &str, expect: Option<u32>) -> ExitCod
     println!("sent in {:.1} s; the robot restarts into it", started.elapsed().as_secs_f32());
     // The robot is gone while it restarts, and its network port with it: a socket that sent
     // meanwhile may have been routed elsewhere (macOS keeps that route), so the robot is asked
-    // through a new one. Its first answer also confirms the new firmware.
+    // through a new one. The new firmware runs on trial until its host confirms it, which
+    // connecting does; one that never answers is given up by the robot, and the old one answers.
     std::thread::sleep(Duration::from_millis(500));
     let deadline = std::time::Instant::now() + UPDATE_RESTART;
     let after = loop {
@@ -348,6 +354,10 @@ fn update(robot: &Robot, addr: &str, path: &str, expect: Option<u32>) -> ExitCod
         }
     };
     println!("robot runs build {:#010x} now", after.build_id);
+    if after.state_flags & wire::FLAG_TRIAL != 0 {
+        eprintln!("it is still on trial: the robot did not take the confirmation");
+        return ExitCode::FAILURE;
+    }
     match expect {
         Some(id) if id != after.build_id => {
             eprintln!("expected build {id:#010x}: the update did not take");
