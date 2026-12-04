@@ -35,8 +35,7 @@ The protocol version is `MAJOR.MINOR`.
 
 | Version | Content |
 |---|---|
-| 1.0 | COMMAND, TELEMETRY, QUERY → INFO, SESSION_CONFIG → CONFIG_ACK; optional DRIVE_SERVICE → SERVICE_ACK (`CAP_DRIVE_SERVICE`), URDF_READ → URDF_CHUNK (`CAP_URDF_READ`) |
-| 1.1 | optional FIRMWARE_WRITE, FIRMWARE_APPLY, FIRMWARE_CONFIRM → FIRMWARE_ACK (`CAP_FIRMWARE_UPDATE`), `state_flags` b5 on trial; DRIVE_SERVICE op 5 UPDATE_FIRMWARE (`CAP_DRIVE_FIRMWARE`), OPERATE_REJECTED bit 32 |
+| 1.0 | COMMAND, TELEMETRY, QUERY → INFO, SESSION_CONFIG → CONFIG_ACK; optional DRIVE_SERVICE → SERVICE_ACK (`CAP_DRIVE_SERVICE`), URDF_READ → URDF_CHUNK (`CAP_URDF_READ`), FIRMWARE_WRITE, FIRMWARE_APPLY, FIRMWARE_CONFIRM → FIRMWARE_ACK (`CAP_FIRMWARE_UPDATE`), DRIVE_SERVICE op 5 UPDATE_FIRMWARE (`CAP_DRIVE_FIRMWARE`) |
 
 ## 2. Transport
 
@@ -170,7 +169,7 @@ stands. A gripper the arm does not have is ignored.
 |---|---|---|
 | 4 | tick | u32, the robot's 2 kHz clock |
 | 8 | state | u8: 0 Idle, 1 Operating, 2 Calibrating |
-| 9 | state_flags | u8: b0 stopping, b1 fault latched, b2 calibration present, b3 bus healthy, b4 holding (a gap in the stream, see the motion watchdog), b5 the firmware runs on trial (1.1, see FIRMWARE_CONFIRM) |
+| 9 | state_flags | u8: b0 stopping, b1 fault latched, b2 calibration present, b3 bus healthy, b4 holding (a gap in the stream, see the motion watchdog), b5 the firmware runs on trial (see FIRMWARE_CONFIRM) |
 | 10 | fault_bits | u16, see §5 |
 | 12 | last_cmd_seq | u32, the last accepted COMMAND (the host measures its round trip from it) |
 | 16 | cmd_age_ticks | u16, ticks since that COMMAND |
@@ -297,7 +296,7 @@ DRIVE_SERVICE:
 | 2 | CALIBRATE_ENCODERS | Calibrates the encoders, keeping the stored motor parameters — what an assembled joint can do. **The drive moves**: a direct drive into both of its end stops, a geared drive at least one motor revolution each way. |
 | 3 | CALIBRATE_MOTOR | Full calibration, motor parameters included. **The drive moves**, further and faster; meant for a free shaft. |
 | 4 | ABORT | Stops the running job on this drive at once (the drive is restarted). |
-| 5 | UPDATE_FIRMWARE | Puts the firmware the robot carries for this drive on it, unless it runs it already, and checks the drive runs it after its restart. Only on robots with `CAP_DRIVE_FIRMWARE` (1.1). **Nothing moves**; the drive restarts. |
+| 5 | UPDATE_FIRMWARE | Puts the firmware the robot carries for this drive on it, unless it runs it already, and checks the drive runs it after its restart. Only on robots with `CAP_DRIVE_FIRMWARE`. **Nothing moves**; the drive restarts. |
 
 The protocol cannot know whether the travel a calibration needs is free. Making
 sure of that is up to whoever starts it.
@@ -380,7 +379,7 @@ until the robot's URDF changes.
 
 ### FIRMWARE_WRITE (0x07, 25 .. 1048 B), FIRMWARE_APPLY (0x08, 20 B), FIRMWARE_CONFIRM (0x09, 16 B) → FIRMWARE_ACK (0x87, 24 B)
 
-Optional: only robots with `CAP_FIRMWARE_UPDATE` (protocol 1.1). A new firmware
+Optional: only robots with `CAP_FIRMWARE_UPDATE`. A new firmware
 for the robot's controller, sent in pieces and then started. `drive` 0 names
 the controller (`arm` is then ignored); 1..8 are kept for an arm's drives and
 its gripper, which a robot refuses (*no target*) until it can update them.
@@ -538,7 +537,7 @@ b3 sensor, b4 calibration flash, b5 watchdog.
 | 3 | FAULT_CLEARED | |
 | 4 | CALIB_DONE | |
 | 5 | CALIB_FAILED | 1 stream lost, 2 fit rejected, 3 flash, 4 aborted by the host, 6 already calibrated this power cycle |
-| 6 | OPERATE_REJECTED | bits: 1 no calibration, 2 bus, 8 fault latched, 16 drive service running, 32 a drive runs other firmware than the robot carries for it (1.1) |
+| 6 | OPERATE_REJECTED | bits: 1 no calibration, 2 bus, 8 fault latched, 16 drive service running, 32 a drive runs other firmware than the robot carries for it |
 | 7 | CONFIG_APPLIED | |
 | 8 | CONFIG_REJECTED | |
 

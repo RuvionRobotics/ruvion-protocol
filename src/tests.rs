@@ -913,7 +913,7 @@ mod drive_service {
         let n = wire::encode_drive_service(&m, &mut buf).unwrap();
         assert_eq!(n, wire::DRIVE_SERVICE_LEN);
         assert_eq!(wire::parse_host(&buf[..n]), Some(HostMsg::DriveService(m)));
-        // UPDATE_FIRMWARE (1.1) is op 5.
+        // UPDATE_FIRMWARE is op 5.
         let mut update = [0u8; wire::MAX_LEN];
         let k = wire::encode_drive_service(&DriveServiceMsg { op: ServiceOp::UpdateFirmware, ..m }, &mut update).unwrap();
         assert_eq!(update[10], 5);

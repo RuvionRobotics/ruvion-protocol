@@ -56,9 +56,8 @@ pub use session::{Action, Mode, Session, SessionParams, TickStatus};
 
 /// The protocol's major version — the header byte of every datagram.
 pub const PROTOCOL_MAJOR: u8 = wire::VERSION;
-/// The protocol's minor version — what a robot reports in INFO. 1 added the
-/// firmware update (FIRMWARE_WRITE, FIRMWARE_APPLY → FIRMWARE_ACK).
-pub const PROTOCOL_MINOR: u8 = 1;
+/// The protocol's minor version — what a robot reports in INFO.
+pub const PROTOCOL_MINOR: u8 = 0;
 
 /// Which arm. On the wire: 0 = left, 1 = right (also the bit order of
 /// INFO's `connected` / `calib_present`).
