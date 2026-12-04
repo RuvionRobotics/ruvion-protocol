@@ -15,6 +15,7 @@
 //! cargo run --example robot -- move left 6 -10 --scale 0.5 --yes
 //! cargo run --example robot -- hold left 60 --scale 0.5 --yes
 //! cargo run --example robot -- calibrate-gravity --yes
+//! cargo run --example robot -- update host_link.bin --expect 1a2b3c4d
 //! ```
 //!
 //! `--addr <ip>` talks to another robot than `192.168.10.10`. Calibrations move the drive and
@@ -32,6 +33,11 @@
 //! the stream, the robot's watchdog stops the run, and nothing is stored. `--log f.csv`
 //! writes every telemetry frame of the arm `--log-arm` (default left) to `f.csv`: its joint
 //! positions, velocities, commanded and measured torques, for a look at the run off the robot.
+//!
+//! `update` sends a firmware image (the raw bytes, as `objcopy -O binary` makes them) to the
+//! robot's controller and starts it, then waits for the robot to answer again and shows the
+//! build it runs. With `--expect` it fails unless that is the given `build_id` (hex): the image's
+//! own, so that a robot that went back to its old firmware does not pass. Idle only.
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -82,7 +88,9 @@ fn usage() -> ExitCode {
          \x20 hold <arm> [seconds] [--scale s] --yes\n\
          \x20                                    energise and hold where the arm stands (default 60 s)\n\
          \x20 calibrate-gravity [--log f.csv] [--log-arm <left|right>] --yes\n\
-         \x20                                    the robot's model calibration: the arm moves through its range"
+         \x20                                    the robot's model calibration: the arm moves through its range\n\
+         \x20 update <image.bin> [--expect <build_id hex>]\n\
+         \x20                                    new firmware for the robot's controller (Idle only)"
     );
     ExitCode::from(2)
 }
@@ -243,7 +251,110 @@ fn main() -> ExitCode {
             }
             calibrate_gravity(&robot, log.as_deref(), log_arm)
         }
+        "update" => {
+            let Some(path) = args.get(1) else {
+                return usage();
+            };
+            let expect = match args.iter().position(|a| a == "--expect") {
+                None => None,
+                Some(i) => match args.get(i + 1).map(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16)) {
+                    Some(Ok(id)) => Some(id),
+                    _ => return usage(),
+                },
+            };
+            update(&robot, &addr, path, expect)
+        }
         _ => usage(),
+    }
+}
+
+/// How long `update` waits for the robot to answer again after it restarted.
+const UPDATE_RESTART: Duration = Duration::from_secs(30);
+
+fn update(robot: &Robot, addr: &str, path: &str, expect: Option<u32>) -> ExitCode {
+    let image = match std::fs::read(path) {
+        Ok(image) => image,
+        Err(e) => {
+            eprintln!("{path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let before = match robot.query() {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if before.capabilities & wire::CAP_FIRMWARE_UPDATE == 0 {
+        eprintln!("this robot takes no firmware over the link (no CAP_FIRMWARE_UPDATE)");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "robot runs build {:#010x}; sending {} bytes, crc {:#010x}",
+        before.build_id,
+        image.len(),
+        wire::firmware_crc(&image)
+    );
+    let started = std::time::Instant::now();
+    let mut shown = 0;
+    let ack = robot.update_firmware(Arm::Left, wire::FIRMWARE_ROBOT, &image, |received, total| {
+        let percent = (received as u64 * 100 / total.max(1) as u64) as u32;
+        if percent >= shown + 10 || received == total {
+            shown = percent;
+            println!("  {percent:3} %  {received} of {total} bytes");
+        }
+    });
+    let ack = match ack {
+        Ok(ack) => ack,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if ack.status != wire::FW_APPLYING {
+        let why = match (ack.status, ack.reason) {
+            (wire::FW_REFUSED, wire::FW_REFUSE_NOT_IDLE) => "refused: the robot is not Idle, or a drive service runs",
+            (wire::FW_REFUSED, wire::FW_REFUSE_NO_TARGET) => "refused: no such target",
+            (wire::FW_REFUSED, wire::FW_REFUSE_TOO_LARGE) => "refused: larger than the robot has room for",
+            (wire::FW_REFUSED, _) => "refused",
+            (wire::FW_FAILED, wire::FW_FAIL_CRC) => "failed: what the robot stored does not match the image's CRC",
+            (wire::FW_FAILED, wire::FW_FAIL_FLASH) => "failed: writing the robot's flash",
+            _ => "not started",
+        };
+        eprintln!("{why} (status {}, reason {}, {} bytes in)", ack.status, ack.reason, ack.received);
+        return ExitCode::FAILURE;
+    }
+    println!("sent in {:.1} s; the robot restarts into it", started.elapsed().as_secs_f32());
+    // The robot is gone while it restarts, and its network port with it: a socket that sent
+    // meanwhile may have been routed elsewhere (macOS keeps that route), so the robot is asked
+    // through a new one. Its first answer also confirms the new firmware.
+    std::thread::sleep(Duration::from_millis(500));
+    let deadline = std::time::Instant::now() + UPDATE_RESTART;
+    let after = loop {
+        match Robot::connect(addr).and_then(|robot| robot.query()) {
+            Ok(i) => break i,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            Err(e) => {
+                eprintln!("the robot does not answer after the update: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    println!("robot runs build {:#010x} now", after.build_id);
+    match expect {
+        Some(id) if id != after.build_id => {
+            eprintln!("expected build {id:#010x}: the update did not take");
+            ExitCode::FAILURE
+        }
+        None if after.build_id == before.build_id => {
+            println!("(the same build as before: the same firmware again, or it went back to the old one)");
+            ExitCode::SUCCESS
+        }
+        _ => ExitCode::SUCCESS,
     }
 }
 
@@ -264,7 +375,11 @@ fn info(robot: &Robot) -> ExitCode {
         }
     };
     println!("protocol      {}.{}", wire::VERSION, i.protocol_minor);
-    let named: Vec<&str> = [(wire::CAP_DRIVE_SERVICE, "drive service"), (wire::CAP_URDF_READ, "URDF read")]
+    let named: Vec<&str> = [
+        (wire::CAP_DRIVE_SERVICE, "drive service"),
+        (wire::CAP_URDF_READ, "URDF read"),
+        (wire::CAP_FIRMWARE_UPDATE, "firmware update"),
+    ]
         .into_iter()
         .filter(|&(bit, _)| i.capabilities & bit != 0)
         .map(|(_, name)| name)

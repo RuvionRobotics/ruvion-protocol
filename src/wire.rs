@@ -25,11 +25,18 @@ pub const MSG_DRIVE_SERVICE: u8 = 0x05;
 /// Read the robot's URDF from an offset. Only on robots that report
 /// [`CAP_URDF_READ`].
 pub const MSG_URDF_READ: u8 = 0x06;
+/// A piece of a firmware image for the robot or one of its drives. Only on
+/// robots that report [`CAP_FIRMWARE_UPDATE`].
+pub const MSG_FIRMWARE_WRITE: u8 = 0x07;
+/// Start the firmware image that has arrived whole. Only with
+/// [`CAP_FIRMWARE_UPDATE`].
+pub const MSG_FIRMWARE_APPLY: u8 = 0x08;
 pub const MSG_TELEMETRY: u8 = 0x81;
 pub const MSG_INFO: u8 = 0x82;
 pub const MSG_CONFIG_ACK: u8 = 0x83;
 pub const MSG_SERVICE_ACK: u8 = 0x85;
 pub const MSG_URDF_CHUNK: u8 = 0x86;
+pub const MSG_FIRMWARE_ACK: u8 = 0x87;
 
 pub const COMMAND_LEN: usize = 352;
 pub const QUERY_LEN: usize = 8;
@@ -47,7 +54,16 @@ pub const URDF_CHUNK_HEADER_LEN: usize = 20;
 /// one Ethernet frame, so it is never fragmented.
 pub const URDF_CHUNK_MAX: usize = 1024;
 /// Big enough for any protocol datagram (RX/TX scratch).
-pub const MAX_LEN: usize = URDF_CHUNK_HEADER_LEN + URDF_CHUNK_MAX;
+/// A FIRMWARE_WRITE is this header followed by up to [`FIRMWARE_CHUNK_MAX`]
+/// bytes of the image, so its length varies too.
+pub const FIRMWARE_WRITE_HEADER_LEN: usize = 24;
+/// The most image bytes one FIRMWARE_WRITE carries.
+pub const FIRMWARE_CHUNK_MAX: usize = 1024;
+pub const FIRMWARE_APPLY_LEN: usize = 20;
+pub const FIRMWARE_ACK_LEN: usize = 24;
+/// The longest datagram either side sends: a full FIRMWARE_WRITE.
+pub const MAX_LEN: usize = FIRMWARE_WRITE_HEADER_LEN + FIRMWARE_CHUNK_MAX;
+const _: () = assert!(MAX_LEN >= URDF_CHUNK_HEADER_LEN + URDF_CHUNK_MAX);
 
 // INFO capability bits: what this robot implements beyond the core
 // (COMMAND / QUERY / SESSION_CONFIG / TELEMETRY, which every robot has).
@@ -55,6 +71,9 @@ pub const MAX_LEN: usize = URDF_CHUNK_HEADER_LEN + URDF_CHUNK_MAX;
 pub const CAP_DRIVE_SERVICE: u16 = 1 << 0;
 /// URDF_READ: the robot hands out the URDF it was built from.
 pub const CAP_URDF_READ: u16 = 1 << 1;
+/// FIRMWARE_WRITE / FIRMWARE_APPLY: the robot takes a new firmware over the
+/// link, for itself (drive [`FIRMWARE_ROBOT`]).
+pub const CAP_FIRMWARE_UPDATE: u16 = 1 << 2;
 
 // TELEMETRY state_flags bits.
 pub const FLAG_STOPPING: u8 = 1 << 0;
@@ -275,6 +294,44 @@ pub const GRAV_COMP_OFF: u8 = 2;
 /// drives are 1..=7).
 pub const GRIPPER_DRIVE: u8 = 8;
 
+/// The `drive` of a FIRMWARE_WRITE / FIRMWARE_APPLY that means the robot's
+/// own controller rather than one of an arm's drives (`arm` is then ignored).
+pub const FIRMWARE_ROBOT: u8 = 0;
+
+// FIRMWARE_ACK status.
+/// No image is being received for this target.
+pub const FW_NONE: u8 = 0;
+/// Part of the image has arrived: `received` bytes from its start.
+pub const FW_RECEIVING: u8 = 1;
+/// All of it has arrived and its CRC is right: it can be applied.
+pub const FW_COMPLETE: u8 = 2;
+/// It is being started: the robot (or drive) restarts into it.
+pub const FW_APPLYING: u8 = 3;
+/// Not taken; `reason` says why.
+pub const FW_REFUSED: u8 = 4;
+/// Taken, but it went wrong; `reason` says how. The image is gone and has to
+/// be sent again from its start.
+pub const FW_FAILED: u8 = 5;
+
+// FIRMWARE_ACK reason for REFUSED.
+/// Firmware is only taken and applied in Idle with no drive service running.
+pub const FW_REFUSE_NOT_IDLE: u8 = 1;
+/// No such target, or the robot cannot update it.
+pub const FW_REFUSE_NO_TARGET: u8 = 2;
+/// Larger than the target has room for.
+pub const FW_REFUSE_TOO_LARGE: u8 = 3;
+/// A piece past what has arrived so far, or a new image that does not start
+/// at offset 0. `received` says where to go on from.
+pub const FW_REFUSE_OUT_OF_ORDER: u8 = 4;
+/// FIRMWARE_APPLY for an image that has not arrived whole (or another one).
+pub const FW_REFUSE_INCOMPLETE: u8 = 5;
+
+// FIRMWARE_ACK reason for FAILED.
+/// All bytes arrived, but their CRC is not the one announced.
+pub const FW_FAIL_CRC: u8 = 1;
+/// Writing it to flash failed.
+pub const FW_FAIL_FLASH: u8 = 2;
+
 /// What a DRIVE_SERVICE asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceOp {
@@ -392,7 +449,67 @@ pub fn urdf_hash(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
 }
 
-/// Any valid host→robot datagram.
+/// The fixed part of a FIRMWARE_WRITE: which image, and where in it the bytes
+/// that come alongside (from [`parse_firmware_write`]) sit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FirmwareWriteMsg {
+    pub token: u32,
+    pub arm: Arm,
+    /// [`FIRMWARE_ROBOT`], or an arm's drive.
+    pub drive: u8,
+    /// The whole image, in bytes. With `image_crc` it names the image: a write
+    /// of another starts over.
+    pub total_len: u32,
+    /// [`firmware_crc`] of the whole image.
+    pub image_crc: u32,
+    pub offset: u32,
+}
+
+/// Start the image named by `total_len` and `image_crc`, which has to have
+/// arrived whole.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FirmwareApplyMsg {
+    pub token: u32,
+    pub arm: Arm,
+    pub drive: u8,
+    pub total_len: u32,
+    pub image_crc: u32,
+}
+
+/// The robot's answer to FIRMWARE_WRITE and FIRMWARE_APPLY.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FirmwareAckMsg {
+    pub token: u32,
+    pub arm: Arm,
+    pub drive: u8,
+    /// `FW_*`.
+    pub status: u8,
+    /// `FW_REFUSE_*` or `FW_FAIL_*`, 0 otherwise.
+    pub reason: u8,
+    /// Bytes of the image that have arrived, all from its start: where the
+    /// host goes on from.
+    pub received: u32,
+    /// The image being received, 0 and 0 with none.
+    pub total_len: u32,
+    pub image_crc: u32,
+}
+
+/// CRC-32 (IEEE, as zlib) over a firmware image, as FIRMWARE_WRITE and
+/// FIRMWARE_APPLY announce it.
+pub fn firmware_crc(bytes: &[u8]) -> u32 {
+    !firmware_crc_update(!0, bytes)
+}
+
+/// [`firmware_crc`] in pieces: start from `!0`, feed every piece in order,
+/// and invert the result.
+pub fn firmware_crc_update(crc: u32, bytes: &[u8]) -> u32 {
+    bytes.iter().fold(crc, |crc, &byte| {
+        (0..8).fold(crc ^ byte as u32, |crc, _| (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg()))
+    })
+}
+
+/// Any valid host→robot datagram. A FIRMWARE_WRITE is not one of them: it
+/// carries borrowed bytes, see [`parse_firmware_write`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HostMsg {
     Command(CommandMsg),
@@ -400,6 +517,7 @@ pub enum HostMsg {
     Config(SessionConfigMsg),
     DriveService(DriveServiceMsg),
     UrdfRead(UrdfReadMsg),
+    FirmwareApply(FirmwareApplyMsg),
 }
 
 /// One arm's share of a TELEMETRY.
@@ -518,6 +636,7 @@ pub enum RobotMsg {
     Info(InfoMsg),
     ConfigAck(ConfigAckMsg),
     ServiceAck(ServiceAckMsg),
+    FirmwareAck(FirmwareAckMsg),
 }
 
 // ---- little-endian primitives ----------------------------------------------
@@ -717,8 +836,42 @@ pub fn parse_host(buf: &[u8]) -> Option<HostMsg> {
         MSG_URDF_READ if buf.len() == URDF_READ_LEN => {
             Some(HostMsg::UrdfRead(UrdfReadMsg { token: u32_at(buf, 4), offset: u32_at(buf, 8) }))
         }
+        MSG_FIRMWARE_APPLY if buf.len() == FIRMWARE_APPLY_LEN => Some(HostMsg::FirmwareApply(FirmwareApplyMsg {
+            token: u32_at(buf, 4),
+            arm: Arm::from_index(buf[8])?,
+            drive: firmware_target(buf[9])?,
+            total_len: u32_at(buf, 12),
+            image_crc: u32_at(buf, 16),
+        })),
         _ => None,
     }
+}
+
+fn firmware_target(drive: u8) -> Option<u8> {
+    (drive <= GRIPPER_DRIVE).then_some(drive)
+}
+
+/// Parse a FIRMWARE_WRITE into its fixed part and the image bytes it carries
+/// (the robot's RX path). `None` unless the bytes fit both the chunk limit and
+/// the image they claim to be from.
+pub fn parse_firmware_write(buf: &[u8]) -> Option<(FirmwareWriteMsg, &[u8])> {
+    if checked_type(buf)? != MSG_FIRMWARE_WRITE || buf.len() < FIRMWARE_WRITE_HEADER_LEN {
+        return None;
+    }
+    let data = &buf[FIRMWARE_WRITE_HEADER_LEN..];
+    let m = FirmwareWriteMsg {
+        token: u32_at(buf, 4),
+        arm: Arm::from_index(buf[8])?,
+        drive: firmware_target(buf[9])?,
+        total_len: u32_at(buf, 12),
+        image_crc: u32_at(buf, 16),
+        offset: u32_at(buf, 20),
+    };
+    let end = m.offset as u64 + data.len() as u64;
+    if data.is_empty() || data.len() > FIRMWARE_CHUNK_MAX || end > m.total_len as u64 {
+        return None;
+    }
+    Some((m, data))
 }
 
 /// Parse a URDF_CHUNK into its fixed part and the URDF bytes it carries (the
@@ -807,6 +960,16 @@ pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
             drive_state: buf[14],
             drive_error: buf[15],
             position: f32_at(buf, 16)?,
+        })),
+        MSG_FIRMWARE_ACK if buf.len() == FIRMWARE_ACK_LEN => Some(RobotMsg::FirmwareAck(FirmwareAckMsg {
+            token: u32_at(buf, 4),
+            arm: Arm::from_index(buf[8])?,
+            drive: firmware_target(buf[9])?,
+            status: buf[10],
+            reason: buf[11],
+            received: u32_at(buf, 12),
+            total_len: u32_at(buf, 16),
+            image_crc: u32_at(buf, 20),
         })),
         _ => None,
     }
@@ -971,6 +1134,57 @@ pub fn encode_service_ack(m: &ServiceAckMsg, out: &mut [u8]) -> Option<usize> {
     b[15] = m.drive_error;
     put_f32(b, 16, m.position);
     Some(SERVICE_ACK_LEN)
+}
+
+/// FIRMWARE_WRITE: header, token u32 @4, arm @8, drive @9, reserved @10..12,
+/// total_len u32 @12, image_crc u32 @16, offset u32 @20, then the bytes.
+pub fn encode_firmware_write(m: &FirmwareWriteMsg, data: &[u8], out: &mut [u8]) -> Option<usize> {
+    if data.is_empty() || data.len() > FIRMWARE_CHUNK_MAX {
+        return None;
+    }
+    let len = FIRMWARE_WRITE_HEADER_LEN + data.len();
+    let b = out.get_mut(..len)?;
+    b.fill(0);
+    put_header(b, MSG_FIRMWARE_WRITE);
+    put_u32(b, 4, m.token);
+    b[8] = m.arm.index();
+    b[9] = m.drive;
+    put_u32(b, 12, m.total_len);
+    put_u32(b, 16, m.image_crc);
+    put_u32(b, 20, m.offset);
+    b[FIRMWARE_WRITE_HEADER_LEN..].copy_from_slice(data);
+    Some(len)
+}
+
+/// FIRMWARE_APPLY (20 B): header, token u32 @4, arm @8, drive @9, reserved
+/// @10..12, total_len u32 @12, image_crc u32 @16.
+pub fn encode_firmware_apply(m: &FirmwareApplyMsg, out: &mut [u8]) -> Option<usize> {
+    let b = out.get_mut(..FIRMWARE_APPLY_LEN)?;
+    b.fill(0);
+    put_header(b, MSG_FIRMWARE_APPLY);
+    put_u32(b, 4, m.token);
+    b[8] = m.arm.index();
+    b[9] = m.drive;
+    put_u32(b, 12, m.total_len);
+    put_u32(b, 16, m.image_crc);
+    Some(FIRMWARE_APPLY_LEN)
+}
+
+/// FIRMWARE_ACK (24 B): header, token u32 @4, arm @8, drive @9, status @10,
+/// reason @11, received u32 @12, total_len u32 @16, image_crc u32 @20.
+pub fn encode_firmware_ack(m: &FirmwareAckMsg, out: &mut [u8]) -> Option<usize> {
+    let b = out.get_mut(..FIRMWARE_ACK_LEN)?;
+    b.fill(0);
+    put_header(b, MSG_FIRMWARE_ACK);
+    put_u32(b, 4, m.token);
+    b[8] = m.arm.index();
+    b[9] = m.drive;
+    b[10] = m.status;
+    b[11] = m.reason;
+    put_u32(b, 12, m.received);
+    put_u32(b, 16, m.total_len);
+    put_u32(b, 20, m.image_crc);
+    Some(FIRMWARE_ACK_LEN)
 }
 
 const _: () = assert!(GRIPPER_COMMAND_AT + 2 * GRIPPER_COMMAND_LEN == COMMAND_LEN);

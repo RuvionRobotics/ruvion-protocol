@@ -35,6 +35,7 @@
 
 pub mod client;
 pub mod config;
+pub mod firmware;
 #[cfg(feature = "std")]
 pub mod host;
 pub mod service;
@@ -49,13 +50,15 @@ pub use host::{
     prefer_periodic_thread, prefer_punctual_thread, HostError, Robot, RobotState, StreamConfig, PERIODIC_COMPUTATION,
     PERIODIC_CONSTRAINT, RT_PRIORITY,
 };
+pub use firmware::{FirmwareReceiver, ImageStore};
 pub use service::ServiceDesk;
 pub use session::{Action, Mode, Session, SessionParams, TickStatus};
 
 /// The protocol's major version — the header byte of every datagram.
 pub const PROTOCOL_MAJOR: u8 = wire::VERSION;
-/// The protocol's minor version — what a robot reports in INFO.
-pub const PROTOCOL_MINOR: u8 = 0;
+/// The protocol's minor version — what a robot reports in INFO. 1 added the
+/// firmware update (FIRMWARE_WRITE, FIRMWARE_APPLY → FIRMWARE_ACK).
+pub const PROTOCOL_MINOR: u8 = 1;
 
 /// Which arm. On the wire: 0 = left, 1 = right (also the bit order of
 /// INFO's `connected` / `calib_present`).

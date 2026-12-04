@@ -147,6 +147,81 @@ fn urdf_hash_is_fnv1a() {
 }
 
 #[test]
+fn firmware_crc_is_zlibs() {
+    // The CRC-32 check value, and the same over pieces, as a robot reading flash back computes it.
+    assert_eq!(wire::firmware_crc(b"123456789"), 0xCBF4_3926);
+    let pieces = [b"1234".as_slice(), b"5", b"6789"];
+    assert_eq!(!pieces.iter().fold(!0, |crc, p| wire::firmware_crc_update(crc, p)), 0xCBF4_3926);
+}
+
+#[test]
+fn firmware_write_apply_ack_roundtrip() {
+    let mut buf = [0u8; wire::MAX_LEN];
+    let image: Vec<u8> = (0..1500).map(|i| (i * 13 % 251) as u8).collect();
+    let w = wire::FirmwareWriteMsg {
+        token: 41,
+        arm: crate::Arm::Right,
+        drive: wire::FIRMWARE_ROBOT,
+        total_len: image.len() as u32,
+        image_crc: wire::firmware_crc(&image),
+        offset: 1024,
+    };
+    let n = wire::encode_firmware_write(&w, &image[1024..], &mut buf).unwrap();
+    assert_eq!(n, wire::FIRMWARE_WRITE_HEADER_LEN + 476);
+    assert_eq!(wire::parse_firmware_write(&buf[..n]), Some((w, &image[1024..])));
+    // Not a HostMsg: it carries borrowed bytes.
+    assert_eq!(wire::parse_host(&buf[..n]), None);
+    // A full piece is the longest datagram there is.
+    assert_eq!(
+        wire::encode_firmware_write(&wire::FirmwareWriteMsg { offset: 0, ..w }, &image[..1024], &mut buf),
+        Some(wire::MAX_LEN)
+    );
+
+    let a = wire::FirmwareApplyMsg { token: 42, arm: crate::Arm::Left, drive: 0, total_len: 1500, image_crc: w.image_crc };
+    let n = wire::encode_firmware_apply(&a, &mut buf).unwrap();
+    assert_eq!(n, wire::FIRMWARE_APPLY_LEN);
+    assert_eq!(wire::parse_host(&buf[..n]), Some(HostMsg::FirmwareApply(a)));
+
+    let k = wire::FirmwareAckMsg {
+        token: 42,
+        arm: crate::Arm::Left,
+        drive: 0,
+        status: wire::FW_REFUSED,
+        reason: wire::FW_REFUSE_OUT_OF_ORDER,
+        received: 1024,
+        total_len: 1500,
+        image_crc: w.image_crc,
+    };
+    let n = wire::encode_firmware_ack(&k, &mut buf).unwrap();
+    assert_eq!(n, wire::FIRMWARE_ACK_LEN);
+    assert_eq!(wire::parse_robot(&buf[..n]), Some(RobotMsg::FirmwareAck(k)));
+}
+
+#[test]
+fn a_firmware_write_that_does_not_hold_together_is_dropped() {
+    let mut buf = [0u8; wire::MAX_LEN + 1];
+    let w = wire::FirmwareWriteMsg {
+        token: 1,
+        arm: crate::Arm::Left,
+        drive: 0,
+        total_len: 2000,
+        image_crc: 0,
+        offset: 1500,
+    };
+    // Past the end of the image it claims to be from.
+    let n = wire::encode_firmware_write(&w, &[0; 600], &mut buf).unwrap();
+    assert_eq!(wire::parse_firmware_write(&buf[..n]), None);
+    // No bytes, or more than a piece.
+    assert_eq!(wire::encode_firmware_write(&w, &[], &mut buf), None);
+    let n = wire::encode_firmware_write(&wire::FirmwareWriteMsg { offset: 0, ..w }, &[0; 1024], &mut buf).unwrap();
+    buf[n] = 0;
+    assert_eq!(wire::parse_firmware_write(&buf[..n + 1]), None);
+    // A target past the gripper.
+    let n = wire::encode_firmware_write(&wire::FirmwareWriteMsg { offset: 0, drive: 9, ..w }, &[0; 10], &mut buf).unwrap();
+    assert_eq!(wire::parse_firmware_write(&buf[..n]), None);
+}
+
+#[test]
 fn command_reserved_bytes_stay_zero() {
     // Bytes 8..12 carried the connection nonce before the connection model was
     // retired. They are reserved now: encode must zero them (a client that still

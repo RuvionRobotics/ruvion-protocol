@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::client::{CalibFail, ClientCore, Event, Reject};
 use super::session::Mode;
 use super::wire::{
+    FirmwareAckMsg, FirmwareApplyMsg, FirmwareWriteMsg,
     self, ArmCommand, ArmTelemetry, GripperCommand, GripperTelemetry, ConfigAckMsg, DesiredMode, DriveServiceMsg, InfoMsg, QueryMsg,
     RobotMsg, ServiceAckMsg, ServiceOp, SessionConfigMsg, TelemetryMsg, UrdfChunkMsg, UrdfReadMsg,
 };
@@ -192,6 +193,7 @@ struct State {
     service: Option<ServiceAckMsg>,
     /// The last URDF_CHUNK and its bytes.
     urdf_chunk: Option<(UrdfChunkMsg, Vec<u8>)>,
+    firmware: Option<FirmwareAckMsg>,
     /// User-facing queue, drained by [`Robot::take_events`].
     events: VecDeque<Event>,
     /// Waiter-facing ring (indexed) — `operate`/`calibrate` scan for events
@@ -227,6 +229,11 @@ pub struct Robot {
 }
 
 const RETRIES: u32 = 4;
+/// How often a firmware request is repeated while its answer is out.
+const FIRMWARE_REPEAT: Duration = Duration::from_millis(100);
+/// How long a firmware request is repeated before the robot counts as gone.
+/// Long enough for a robot that erases a flash sector before it answers.
+pub const FIRMWARE_PATIENCE: Duration = Duration::from_secs(10);
 const REPLY_WINDOW: Duration = Duration::from_millis(300);
 
 impl Robot {
@@ -267,6 +274,7 @@ impl Robot {
                 ack: None,
                 service: None,
                 urdf_chunk: None,
+                firmware: None,
                 events: VecDeque::new(),
                 recent: VecDeque::new(),
                 evt_counter: 0,
@@ -346,6 +354,75 @@ impl Robot {
             }
         }
         Err(HostError::Timeout("URDF_CHUNK"))
+    }
+
+    /// Sends `image` as the new firmware of the robot's controller (`drive`
+    /// [`wire::FIRMWARE_ROBOT`], `arm` ignored) and starts it: FIRMWARE_WRITE
+    /// piece by piece, each repeated until its answer comes, going on from
+    /// wherever the robot says the image so far ends, then FIRMWARE_APPLY.
+    /// `on_progress` sees the bytes in so far and the total.
+    ///
+    /// Returns the last answer: FW_APPLYING when the robot restarts into the
+    /// image. A refusal or failure is an answer too, not an error; look at its
+    /// `status` and `reason`. Whether the new firmware then runs, its
+    /// `build_id` in INFO says once the robot is back. `Err` only for
+    /// transport: no answer for [`FIRMWARE_PATIENCE`].
+    pub fn update_firmware(
+        &self,
+        arm: Arm,
+        drive: u8,
+        image: &[u8],
+        mut on_progress: impl FnMut(u32, u32),
+    ) -> Result<FirmwareAckMsg, HostError> {
+        let total_len = u32::try_from(image.len()).map_err(|_| HostError::Timeout("an image under 4 GB"))?;
+        let image_crc = wire::firmware_crc(image);
+        let mut offset = 0u32;
+        while offset < total_len {
+            let end = (offset as usize + wire::FIRMWARE_CHUNK_MAX).min(image.len());
+            let ack = self.firmware_round_trip(|token, buf| {
+                let m = FirmwareWriteMsg { token, arm, drive, total_len, image_crc, offset };
+                wire::encode_firmware_write(&m, &image[offset as usize..end], buf)
+            })?;
+            let ours = (ack.total_len, ack.image_crc) == (total_len, image_crc);
+            match ack.status {
+                wire::FW_RECEIVING if ours => offset = ack.received,
+                wire::FW_COMPLETE if ours => offset = total_len,
+                wire::FW_REFUSED if ack.reason == wire::FW_REFUSE_OUT_OF_ORDER => offset = if ours { ack.received } else { 0 },
+                _ => return Ok(ack),
+            }
+            on_progress(offset, total_len);
+        }
+        self.firmware_round_trip(|token, buf| {
+            wire::encode_firmware_apply(&FirmwareApplyMsg { token, arm, drive, total_len, image_crc }, buf)
+        })
+    }
+
+    /// One firmware request, repeated with a fresh token every
+    /// [`FIRMWARE_REPEAT`] until its answer comes.
+    fn firmware_round_trip(
+        &self,
+        encode: impl Fn(u32, &mut [u8]) -> Option<usize>,
+    ) -> Result<FirmwareAckMsg, HostError> {
+        let deadline = Instant::now() + FIRMWARE_PATIENCE;
+        while Instant::now() < deadline {
+            let token = self.sh.m.lock().unwrap().core.next_token();
+            let mut buf = [0u8; wire::MAX_LEN];
+            let n = encode(token, &mut buf).expect("a firmware request fits a datagram");
+            self.sh.sock.send(&buf[..n])?;
+            let until = Instant::now() + FIRMWARE_REPEAT;
+            let mut st = self.sh.m.lock().unwrap();
+            loop {
+                if let Some(a) = st.firmware.take_if(|a| a.token == token) {
+                    return Ok(a);
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                st = self.sh.cv.wait_timeout(st, left).unwrap().0;
+            }
+        }
+        Err(HostError::Timeout("FIRMWARE_ACK"))
     }
 
     /// Fresh QUERY → INFO (token-matched, retried). Read-only: it reports the
@@ -1147,6 +1224,7 @@ fn rx_loop(sh: &Shared) {
             RobotMsg::Info(i) => st.info = Some(i),
             RobotMsg::ConfigAck(a) => st.ack = Some(a),
             RobotMsg::ServiceAck(a) => st.service = Some(a),
+            RobotMsg::FirmwareAck(a) => st.firmware = Some(a),
         }
         sh.cv.notify_all();
         drop(st);

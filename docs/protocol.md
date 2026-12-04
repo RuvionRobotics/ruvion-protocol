@@ -36,18 +36,20 @@ The protocol version is `MAJOR.MINOR`.
 | Version | Content |
 |---|---|
 | 1.0 | COMMAND, TELEMETRY, QUERY → INFO, SESSION_CONFIG → CONFIG_ACK; optional DRIVE_SERVICE → SERVICE_ACK (`CAP_DRIVE_SERVICE`), URDF_READ → URDF_CHUNK (`CAP_URDF_READ`) |
+| 1.1 | optional FIRMWARE_WRITE, FIRMWARE_APPLY → FIRMWARE_ACK (`CAP_FIRMWARE_UPDATE`) |
 
 ## 2. Transport
 
 - **UDP only, one socket**, robot port **47700**. Every message has a fixed length
-  per type (URDF_CHUNK alone varies, see §3), all fields little-endian. No TCP, no reliability layer, no connection.
+  per type (URDF_CHUNK and FIRMWARE_WRITE alone vary, see §3), all fields little-endian. No TCP, no reliability layer, no connection.
 - **Two kinds of exchange:**
   - **Stream** — COMMAND (host → robot) and TELEMETRY (robot → host), both
     periodic and *latest wins*: a lost datagram is replaced by the next one.
     Mode changes ride in every COMMAND as `desired_mode`, events ride in every
     TELEMETRY, so nothing depends on a single datagram arriving.
   - **Request / response** — QUERY → INFO, SESSION_CONFIG → CONFIG_ACK,
-    DRIVE_SERVICE → SERVICE_ACK, URDF_READ → URDF_CHUNK. Each request carries a `token` that the answer
+    DRIVE_SERVICE → SERVICE_ACK, URDF_READ → URDF_CHUNK, FIRMWARE_WRITE and
+    FIRMWARE_APPLY → FIRMWARE_ACK. Each request carries a `token` that the answer
     echoes. Requests are idempotent: the **host repeats** a request until the
     answer arrives (suggested: every 50 ms). The robot answers to the sender.
 - **Rate.** The stream period is set by SESSION_CONFIG as `stream_divider`, in
@@ -77,11 +79,14 @@ Common header, 4 bytes: `magic[2] = "LG"`, `version u8` (= MAJOR = 1),
 | 0x03 SESSION_CONFIG | host → robot | 19 |
 | 0x05 DRIVE_SERVICE | host → robot | 12 |
 | 0x06 URDF_READ | host → robot | 12 |
+| 0x07 FIRMWARE_WRITE | host → robot | 25 .. 1048 |
+| 0x08 FIRMWARE_APPLY | host → robot | 20 |
 | 0x81 TELEMETRY | robot → host | 287 |
 | 0x82 INFO | robot → host | 237 |
 | 0x83 CONFIG_ACK | robot → host | 23 |
 | 0x85 SERVICE_ACK | robot → host | 20 |
 | 0x86 URDF_CHUNK | robot → host | 20 .. 1044 |
+| 0x87 FIRMWARE_ACK | robot → host | 24 |
 
 0x04 / 0x84 are retired and not reassigned. Reserved bytes are sent as zero and
 ignored on receipt. Units: positions rad, velocities rad/s, torques Nm, all on
@@ -203,7 +208,7 @@ INFO:
 | 4 | token | u32, echoed |
 | 8 | protocol_minor | u8 (MAJOR is the header byte) |
 | 9 | reserved | 1 B |
-| 10 | capabilities | u16: b0 `CAP_DRIVE_SERVICE`, b1 `CAP_URDF_READ` |
+| 10 | capabilities | u16: b0 `CAP_DRIVE_SERVICE`, b1 `CAP_URDF_READ`, b2 `CAP_FIRMWARE_UPDATE` |
 | 12 | state, state_flags | u8, u8 (as in TELEMETRY) |
 | 14 | fault_bits | u16 |
 | 16 | build_id | u32, firmware build |
@@ -363,6 +368,65 @@ and checks the result against `urdf_hash`. If `total_len` or `urdf_hash` differ
 between chunks the URDF changed during the read, and the host starts over. A
 lost chunk is asked for again; `urdf_hash` also lets a host keep a cached copy
 until the robot's URDF changes.
+
+### FIRMWARE_WRITE (0x07, 25 .. 1048 B), FIRMWARE_APPLY (0x08, 20 B) → FIRMWARE_ACK (0x87, 24 B)
+
+Optional: only robots with `CAP_FIRMWARE_UPDATE` (protocol 1.1). A new firmware
+for the robot's controller, sent in pieces and then started. `drive` 0 names
+the controller (`arm` is then ignored); 1..8 are kept for an arm's drives and
+its gripper, which a robot refuses (*no target*) until it can update them.
+
+FIRMWARE_WRITE:
+
+| Offset | Field | Type |
+|---|---|---|
+| 4 | token | u32 |
+| 8 | arm | u8 |
+| 9 | drive | u8: 0 the controller |
+| 10 | reserved | 2 B |
+| 12 | total_len | u32, the whole image in bytes |
+| 16 | image_crc | u32, CRC-32 (IEEE, as zlib) of the whole image |
+| 20 | offset | u32, where in the image the bytes sit |
+| 24 | data | 1 .. 1024 bytes of the image from `offset` |
+
+FIRMWARE_APPLY: `token u32` @4, `arm u8` @8, `drive u8` @9, reserved 2 B,
+`total_len u32` @12, `image_crc u32` @16 — the image to start.
+
+FIRMWARE_ACK, the answer to both:
+
+| Offset | Field | Type |
+|---|---|---|
+| 4 | token | u32, echoed |
+| 8 | arm, drive | u8 ×2, echoed |
+| 10 | status | u8: 0 none, 1 receiving, 2 complete, 3 applying, 4 refused, 5 failed |
+| 11 | reason | u8, see below |
+| 12 | received | u32, bytes of the image that have arrived, all from its start |
+| 16 | total_len | u32, the image being received (0 with none) |
+| 20 | image_crc | u32 |
+
+`reason` for *refused*: 1 the robot is not Idle (or a drive service runs), 2 no
+such target, 3 larger than the target has room for, 4 out of order (a piece past
+`received`, a piece other than the last shorter than 1024 bytes, or a new image
+that does not start at offset 0), 5 FIRMWARE_APPLY for an image that has not
+arrived whole. For *failed*: 1 the CRC of what was stored is not `image_crc`, 2
+writing it failed. A failed image is sent again from offset 0.
+
+Rules:
+
+- `total_len` and `image_crc` name the image. A piece of another image starts it
+  over, and has to be at offset 0.
+- The host sends the pieces in order, 1024 bytes each but the last, each at the
+  `received` of the last answer, and repeats a piece (fresh token) until its
+  answer comes. The robot takes a piece only where the image so far ends, so a
+  repeat changes nothing. A robot may take a few seconds to answer the first
+  piece while it makes room.
+- When the last byte is in, the robot checks the CRC of what it stored and
+  answers *complete* or *failed*.
+- FIRMWARE_APPLY starts a complete image: the robot answers *applying*, then
+  restarts into it. Only from Idle. Until the new firmware has run for a while,
+  the robot keeps the one before and goes back to it if the new one does not come
+  up; whether the new one runs, INFO's `build_id` tells once the robot answers
+  again.
 
 ## 4. Session
 
