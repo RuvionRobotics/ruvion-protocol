@@ -565,12 +565,9 @@ impl Robot {
         }
     }
 
-    /// Replace `arm`'s gripper command, as [`set_command`](Self::set_command)
-    /// does the arm's (stamped now if unstamped, sent on write).
-    pub fn set_gripper_command(&self, arm: Arm, mut cmd: GripperCommand) {
-        if cmd.stamp_us == 0 {
-            cmd.stamp_us = self.host_time_us();
-        }
+    /// Replace `arm`'s gripper command (its closing force), sent on write as
+    /// [`set_command`](Self::set_command) does the arm's.
+    pub fn set_gripper_command(&self, arm: Arm, cmd: GripperCommand) {
         let period = Duration::from_micros(u64::from(self.sh.period_us.load(Ordering::Relaxed)));
         let sow = self.sh.send_on_write.load(Ordering::Relaxed);
         let due = {
@@ -629,13 +626,9 @@ impl Robot {
     /// stiffness scale (the validated hold-current pattern: no jump, gains
     /// ramp robot-side). Blocks until OPERATING. On failure the stream falls
     /// back to Idle.
+    ///
+    /// The grippers start with no force: they open, or stay open.
     pub fn operate(&self, scale: [f32; 7], timeout: Duration) -> Result<(), HostError> {
-        self.operate_with(scale, 1.0, timeout)
-    }
-
-    /// [`operate`](Self::operate), the grippers held where they stand at
-    /// `gripper_scale` (0..1 of their stiffness envelope).
-    pub fn operate_with(&self, scale: [f32; 7], gripper_scale: f32, timeout: Duration) -> Result<(), HostError> {
         // Fresh measured pose as the hold target for both arms.
         let deadline = Instant::now() + timeout;
         self.arm_idle(deadline)?;
@@ -649,19 +642,13 @@ impl Robot {
             scale,
             stamp_us: now,
         };
-        let hold_gripper = |g: &GripperTelemetry| GripperCommand {
-            target_position: g.position,
-            scale: gripper_scale,
-            stamp_us: now,
-            ..GripperCommand::ZERO
-        };
         let start = {
             let mut st = self.sh.m.lock().unwrap();
             let (l, r) = (hold(&t.left), hold(&t.right));
             st.core.set_left(l);
             st.core.set_right(r);
-            st.core.set_gripper(Arm::Left, hold_gripper(&t.left_gripper));
-            st.core.set_gripper(Arm::Right, hold_gripper(&t.right_gripper));
+            st.core.set_gripper(Arm::Left, GripperCommand::ZERO);
+            st.core.set_gripper(Arm::Right, GripperCommand::ZERO);
             st.core.set_desired(DesiredMode::Operate);
             st.evt_counter
         };
