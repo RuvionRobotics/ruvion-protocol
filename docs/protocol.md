@@ -35,7 +35,7 @@ The protocol version is `MAJOR.MINOR`.
 
 | Version | Content |
 |---|---|
-| 1.0 | COMMAND, TELEMETRY, QUERY → INFO, SESSION_CONFIG → CONFIG_ACK; optional DRIVE_SERVICE → SERVICE_ACK (`CAP_DRIVE_SERVICE`), URDF_READ → URDF_CHUNK (`CAP_URDF_READ`), FIRMWARE_WRITE, FIRMWARE_APPLY, FIRMWARE_CONFIRM → FIRMWARE_ACK (`CAP_FIRMWARE_UPDATE`), DRIVE_SERVICE op 5 UPDATE_FIRMWARE (`CAP_DRIVE_FIRMWARE`) |
+| 1.0 | COMMAND, TELEMETRY, QUERY → INFO, SESSION_CONFIG → CONFIG_ACK; optional DRIVE_SERVICE → SERVICE_ACK (`CAP_DRIVE_SERVICE`), URDF_READ → URDF_CHUNK (`CAP_URDF_READ`), FIRMWARE_WRITE, FIRMWARE_APPLY, FIRMWARE_CONFIRM → FIRMWARE_ACK (`CAP_FIRMWARE_UPDATE`), DRIVE_SERVICE op 5 UPDATE_FIRMWARE (`CAP_DRIVE_FIRMWARE`), CALIBRATION_READ → CALIBRATION_CHUNK (`CAP_CALIBRATION_READ`) |
 
 ## 2. Transport
 
@@ -81,12 +81,14 @@ Common header, 4 bytes: `magic[2] = "LG"`, `version u8` (= MAJOR = 1),
 | 0x07 FIRMWARE_WRITE | host → robot | 25 .. 1048 |
 | 0x08 FIRMWARE_APPLY | host → robot | 20 |
 | 0x09 FIRMWARE_CONFIRM | host → robot | 16 |
+| 0x0A CALIBRATION_READ | host → robot | 12 |
 | 0x81 TELEMETRY | robot → host | 287 |
-| 0x82 INFO | robot → host | 237 |
+| 0x82 INFO | robot → host | 261 |
 | 0x83 CONFIG_ACK | robot → host | 23 |
 | 0x85 SERVICE_ACK | robot → host | 20 |
 | 0x86 URDF_CHUNK | robot → host | 20 .. 1044 |
 | 0x87 FIRMWARE_ACK | robot → host | 24 |
+| 0x8A CALIBRATION_CHUNK | robot → host | 20 .. 1044 |
 
 0x04 / 0x84 are retired and not reassigned. Reserved bytes are sent as zero and
 ignored on receipt. Units: positions rad, velocities rad/s, torques Nm, all on
@@ -198,7 +200,7 @@ measured torque: on an object, the grip) [N].
 replaces it, and the host deduplicates by `evt_seq`. Lasting conditions are also
 in `state_flags` / `fault_bits`.
 
-### QUERY (0x02, 8 B) → INFO (0x82, 237 B)
+### QUERY (0x02, 8 B) → INFO (0x82, 261 B)
 
 QUERY: `token u32` at offset 4. Read-only; the robot answers at any time, also
 with its drives off, and commits nothing.
@@ -210,7 +212,7 @@ INFO:
 | 4 | token | u32, echoed |
 | 8 | protocol_minor | u8 (MAJOR is the header byte) |
 | 9 | reserved | 1 B |
-| 10 | capabilities | u16: b0 `CAP_DRIVE_SERVICE`, b1 `CAP_URDF_READ`, b2 `CAP_FIRMWARE_UPDATE`, b3 `CAP_DRIVE_FIRMWARE` |
+| 10 | capabilities | u16: b0 `CAP_DRIVE_SERVICE`, b1 `CAP_URDF_READ`, b2 `CAP_FIRMWARE_UPDATE`, b3 `CAP_DRIVE_FIRMWARE`, b4 `CAP_CALIBRATION_READ` |
 | 12 | state, state_flags | u8, u8 (as in TELEMETRY) |
 | 14 | fault_bits | u16 |
 | 16 | build_id | u32, firmware build |
@@ -230,6 +232,18 @@ INFO:
 | 232 | stream_divider | u16 |
 | 234 | watchdog_ticks | u16, 2 kHz ticks without a COMMAND after which the arm is stopped (the motion watchdog) |
 | 236 | gravity_comp | u8: 1 on, 0 off |
+| 237 | first_drive_fault.arm | u8: 0 none, 1 left, 2 right — the first drive that went into fault since the robot started |
+| 238 | first_drive_fault.drive | u8: 1..7 the joint's drive, 8 the gripper |
+| 239 | first_drive_fault.code | u16: the drive's error code then (0 where the bus carries none, as on EtherCAT) |
+| 241 | first_drive_fault.tick | u32: the robot's tick then (as TELEMETRY's) |
+| 245 | drive_faults | u16: how often a drive went into fault since the robot started (saturating) |
+| 247 | cycle_max_us | u16: the longest the control cycle has computed since the robot started [µs], of its 500 µs at 2 kHz; 0 not measured. Near 500 the cycle runs out of time |
+| 249 | supply_min | u16: the lowest supply voltage a drive reported since the robot started [10 mV]; 0 none reported (EtherCAT drives do not) |
+| 251 | first_drive_limit.arm | u8: 0 none, 1 left, 2 right — the first drive that gave less torque than asked at its power (the supply) or its speed since the robot started |
+| 252 | first_drive_limit.drive | u8: 1..7 the joint's drive, 8 the gripper |
+| 253 | first_drive_limit.code | u16: low byte why it gave way then, high byte every bit any drive reported since the robot started (also with arm 0); one bit each: 1 board hot, 2 motor hot, 4 power (the supply sagging, or the drive at its power), 8 speed, 16 more torque asked than the drive gives |
+| 255 | first_drive_limit.tick | u32: the robot's tick then |
+| 259 | drive_limits | u16: how many drive reports said power or speed since the robot started (saturating; a CAN FD drive reports about every 4 ms) |
 
 The limits are per joint of one arm (both arms of a robot share them).
 
@@ -371,13 +385,84 @@ URDF_CHUNK:
 | 16 | urdf_hash | u32, FNV-1a (32 bit) of the whole URDF |
 | 20 | data | up to 1024 bytes of the URDF from `offset` |
 
-URDF_CHUNK is the only datagram whose length varies: 20 bytes plus the data.
+URDF_CHUNK's length varies: 20 bytes plus the data.
 An `offset` at or past the end is answered with no data. The host asks from
 offset 0, then from where the data so far ends, until a chunk comes back empty,
 and checks the result against `urdf_hash`. If `total_len` or `urdf_hash` differ
 between chunks the URDF changed during the read, and the host starts over. A
 lost chunk is asked for again; `urdf_hash` also lets a host keep a cached copy
 until the robot's URDF changes.
+
+### CALIBRATION_READ (0x0A, 12 B) → CALIBRATION_CHUNK (0x8A, 20 + n B)
+
+Optional: only robots with `CAP_CALIBRATION_READ`. The robot hands out what its
+calibration measured of this one unit: per arm the links' masses, centres of
+mass and inertia, and the drives' friction and rotor inertia. With the URDF
+(geometry, joint axes, limits) that is the unit's dynamic model, for a digital
+twin or a host-side simulation. Read-only and stateless like URDF_READ, and
+read the same way: answered in any mode, the same two layouts with 0x0A / 0x8A
+as the type, `total_len` the record's length and the hash the FNV-1a (32 bit)
+of the whole record. The record changes when a calibration is stored; a host
+that caches it keeps the hash.
+
+The record, little-endian, every value an f32. A robot may hand out a longer
+record than this one: a host reads what it knows and ignores the rest. An arm
+that was never calibrated reads as zeros (its fit values as 1).
+
+| Offset | Length | Content |
+|---|---|---|
+| 0 | 140 | left arm: masses and centres of mass |
+| 140 | 140 | right arm: the same |
+| 280 | 168 | left arm: friction of drives 1..7 |
+| 448 | 168 | right arm: the same |
+| 616 | 308 | left arm: inertia |
+| 924 | 308 | right arm: the same |
+
+Masses and centres of mass (140 B):
+
+| Offset | Field | Type |
+|---|---|---|
+| 0 | mass of links 1..7 [kg] | f32[7] |
+| 28 | first moment `m·c` of links 1..7 [kg m], x y z each | f32[7][3] |
+| 112 | fit of joints 1..7, 0..1: how much of the joint's holding torque the model explains | f32[7] |
+
+Friction of one drive (24 B), at the drive's output, magnitudes ≥ 0, `+` for a
+positive and `−` for a negative velocity. Moving, the drive loses
+`Fc + Fv·|v|`; `Fs` is what it takes to get it moving from rest (0 = not
+measured).
+
+| Offset | Field | Type |
+|---|---|---|
+| 0 | Coulomb `Fc` +, − [Nm] | f32[2] |
+| 8 | viscous `Fv` +, − [Nm s/rad] | f32[2] |
+| 16 | breakaway `Fs` +, − [Nm] | f32[2] |
+
+Inertia (308 B):
+
+| Offset | Field | Type |
+|---|---|---|
+| 0 | links 1..7, ten values each: `m` [kg], `m·cx, m·cy, m·cz` [kg m], `Ixx, Ixy, Ixz, Iyy, Iyz, Izz` [kg m²] | f32[7][10] |
+| 280 | rotor inertia of drives 1..7 [kg m², at the drive's output] | f32[7] |
+
+A link's values are in the frame the robot's model gives it, which is not the
+URDF's link frame. Its origin is the centre its joint turns about: where the
+axes of joints 1..3 meet (the shoulder) for links 1..3, joint 4 (the elbow) for
+link 4, where the axes of joints 5..7 meet (the wrist) for links 5..7. With
+every joint at zero its x is `base_link`'s x and its y and z are opposite to
+`base_link`'s, so z points down a hanging arm; both arms use the same axes. The
+inertia tensor is about that origin, not about the centre of mass. The mass and
+first moments of the inertia block are those of the first block when both were
+measured. The gripper counts to link 7. A drive is not a joint where two drives
+turn two joints together (a differential wrist): friction and rotor inertia are
+per drive.
+
+The values are a fit to measured torques. Together they reproduce what the
+arm's drives have to give for a motion; one value alone need not be the
+physical one. What no torque depends on stays zero (the mass of links 1..3,
+which sit at the shoulder), what two values share is split between them (a
+link's inertia about its joint and that drive's rotor), and a single link's
+tensor or a rotor can come out negative. A simulator that wants a physical
+`<inertial>` per link cannot take them as they are.
 
 ### FIRMWARE_WRITE (0x07, 25 .. 1048 B), FIRMWARE_APPLY (0x08, 20 B), FIRMWARE_CONFIRM (0x09, 16 B) → FIRMWARE_ACK (0x87, 24 B)
 

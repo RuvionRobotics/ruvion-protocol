@@ -76,6 +76,7 @@ fn usage() -> ExitCode {
          commands:\n\
          \x20 info                               what the robot is and can do\n\
          \x20 urdf [file]                        the URDF the robot runs, to the file or stdout\n\
+         \x20 calibration [file]                 what the robot's calibration measured of it; its record to the file\n\
          \x20 gravity <on|off>                   gravity compensation, until the robot restarts (Idle only)\n\
          \x20 watch                              joint positions, twice a second\n\
          \x20 status <left|right> <1..7>         a drive and its latest job\n\
@@ -178,6 +179,7 @@ fn main() -> ExitCode {
     match command.as_str() {
         "info" => info(&robot),
         "urdf" => urdf(&robot, args.get(1).map(String::as_str)),
+        "calibration" => calibration(&robot, args.get(1).map(String::as_str)),
         "gravity" => match args.get(1).map(String::as_str) {
             Some("on") => gravity(&robot, true),
             Some("off") => gravity(&robot, false),
@@ -393,6 +395,7 @@ fn info(robot: &Robot) -> ExitCode {
         (wire::CAP_URDF_READ, "URDF read"),
         (wire::CAP_FIRMWARE_UPDATE, "firmware update"),
         (wire::CAP_DRIVE_FIRMWARE, "drive firmware"),
+        (wire::CAP_CALIBRATION_READ, "calibration read"),
     ]
         .into_iter()
         .filter(|&(bit, _)| i.capabilities & bit != 0)
@@ -421,6 +424,114 @@ fn info(robot: &Robot) -> ExitCode {
         f32::from(i.watchdog_ticks) / 2.0,
         if i.gravity_comp != 0 { "on" } else { "off" }
     );
+    let f = i.first_drive_fault;
+    if i.drive_faults == 0 {
+        println!("drive faults  none since the robot started");
+    } else {
+        let arm = match f.arm {
+            1 => "left",
+            2 => "right",
+            _ => "?",
+        };
+        let drive = if f.drive == 8 { "the gripper".to_string() } else { format!("drive {}", f.drive) };
+        println!(
+            "drive faults  {} since the robot started; the first: {arm} arm, {drive}, error {}, at tick {} ({:.1} s after start)",
+            i.drive_faults,
+            f.code,
+            f.tick,
+            f.tick as f64 / 2000.0
+        );
+    }
+    if i.supply_min > 0.0 {
+        println!("supply        at least {:.2} V since the robot started (as the drives read it)", i.supply_min);
+    }
+    let l = i.first_drive_limit;
+    let why = |bits: u16| -> String {
+        let v: Vec<&str> = [
+            (wire::LIMIT_BOARD_HOT, "board hot"),
+            (wire::LIMIT_MOTOR_HOT, "motor hot"),
+            (wire::LIMIT_POWER, "power/supply"),
+            (wire::LIMIT_SPEED, "speed"),
+            (wire::LIMIT_TORQUE, "torque asked beyond the drive"),
+        ]
+        .into_iter()
+        .filter(|(b, _)| bits & b != 0)
+        .map(|(_, n)| n)
+        .collect();
+        if v.is_empty() { "none".into() } else { v.join(", ") }
+    };
+    if i.drive_limits == 0 {
+        println!("drive limits  no drive at its power or speed since the robot started");
+    } else {
+        let arm = match l.arm {
+            1 => "left",
+            2 => "right",
+            _ => "?",
+        };
+        let drive = if l.drive == 8 { "the gripper".to_string() } else { format!("drive {}", l.drive) };
+        println!(
+            "drive limits  {} reports of a drive at its power or speed since the robot started; the first: {arm} arm, {drive}, {}, at tick {} ({:.1} s after start)",
+            i.drive_limits,
+            why(l.code & 0xff),
+            l.tick,
+            l.tick as f64 / 2000.0
+        );
+    }
+    println!("              any drive reported since the start: {}", why(l.code >> 8));
+    if i.cycle_max_us != 0 {
+        println!("cycle         computed at most {} us of 500 since the robot started", i.cycle_max_us);
+    }
+    ExitCode::SUCCESS
+}
+
+/// The robot's calibration record (CALIBRATION_READ), as docs/protocol.md lays it out:
+/// printed per arm, and its bytes written to `file` if one is given.
+fn calibration(robot: &Robot, file: Option<&str>) -> ExitCode {
+    let record = match robot.calibration() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(file) = file {
+        if let Err(e) = std::fs::write(file, &record) {
+            eprintln!("{file}: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!("{} bytes to {file}", record.len());
+    }
+    if record.len() < 1232 {
+        println!("a record of {} bytes: not the layout this tool prints", record.len());
+        return ExitCode::SUCCESS;
+    }
+    let f = |at: usize| f32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]]);
+    for (arm, name) in ["left", "right"].into_iter().enumerate() {
+        let (g, fr, i) = (arm * 140, 280 + arm * 168, 616 + arm * 308);
+        if (0..28).all(|k| f(g + 4 * k) == 0.0) {
+            println!("{name} arm: not calibrated");
+            continue;
+        }
+        println!("{name} arm");
+        println!("  link  mass [kg]  first moment [kg m]         fit   inertia about the frame origin [kg m2]: xx xy xz yy yz zz");
+        for k in 0..7 {
+            let m = g + 28 + 12 * k;
+            let l = i + 40 * k + 16;
+            println!(
+                "  {}     {:8.3}   {:7.4} {:7.4} {:7.4}   {:4.2}   {:8.5} {:8.5} {:8.5} {:8.5} {:8.5} {:8.5}",
+                k + 1, f(g + 4 * k), f(m), f(m + 4), f(m + 8), f(g + 112 + 4 * k),
+                f(l), f(l + 4), f(l + 8), f(l + 12), f(l + 16), f(l + 20)
+            );
+        }
+        println!("  drive  Coulomb +/- [Nm]    viscous +/- [Nm s/rad]  breakaway +/- [Nm]   rotor [kg m2]");
+        for k in 0..7 {
+            let d = fr + 24 * k;
+            println!(
+                "  {}      {:7.4} {:7.4}     {:7.4} {:7.4}         {:7.4} {:7.4}      {:9.6}",
+                k + 1, f(d), f(d + 4), f(d + 8), f(d + 12), f(d + 16), f(d + 20), f(i + 280 + 4 * k)
+            );
+        }
+    }
     ExitCode::SUCCESS
 }
 

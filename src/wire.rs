@@ -34,18 +34,25 @@ pub const MSG_FIRMWARE_APPLY: u8 = 0x08;
 /// The firmware that runs on trial stays: the host has heard it. Only with
 /// [`CAP_FIRMWARE_UPDATE`].
 pub const MSG_FIRMWARE_CONFIRM: u8 = 0x09;
+/// Read the robot's calibration record from an offset. Only on robots that
+/// report [`CAP_CALIBRATION_READ`].
+pub const MSG_CALIBRATION_READ: u8 = 0x0A;
 pub const MSG_TELEMETRY: u8 = 0x81;
 pub const MSG_INFO: u8 = 0x82;
 pub const MSG_CONFIG_ACK: u8 = 0x83;
 pub const MSG_SERVICE_ACK: u8 = 0x85;
 pub const MSG_URDF_CHUNK: u8 = 0x86;
 pub const MSG_FIRMWARE_ACK: u8 = 0x87;
+pub const MSG_CALIBRATION_CHUNK: u8 = 0x8A;
 
 pub const COMMAND_LEN: usize = 352;
 pub const QUERY_LEN: usize = 8;
 pub const SESSION_CONFIG_LEN: usize = 19;
 pub const TELEMETRY_LEN: usize = 287;
-pub const INFO_LEN: usize = 237;
+pub const INFO_LEN: usize = 261;
+/// INFO as firmware before alpha.6 sends it, without the drive faults: still read (they
+/// come out as none), so a host can update a robot that runs such firmware.
+pub const INFO_LEN_ALPHA5: usize = 237;
 pub const CONFIG_ACK_LEN: usize = 23;
 pub const DRIVE_SERVICE_LEN: usize = 12;
 pub const SERVICE_ACK_LEN: usize = 20;
@@ -56,6 +63,11 @@ pub const URDF_CHUNK_HEADER_LEN: usize = 20;
 /// The most URDF bytes one URDF_CHUNK carries. Keeps the datagram well inside
 /// one Ethernet frame, so it is never fragmented.
 pub const URDF_CHUNK_MAX: usize = 1024;
+pub const CALIBRATION_READ_LEN: usize = 12;
+/// A CALIBRATION_CHUNK is laid out like a URDF_CHUNK: this header, then up to
+/// [`CALIBRATION_CHUNK_MAX`] bytes of the record.
+pub const CALIBRATION_CHUNK_HEADER_LEN: usize = 20;
+pub const CALIBRATION_CHUNK_MAX: usize = 1024;
 /// Big enough for any protocol datagram (RX/TX scratch).
 /// A FIRMWARE_WRITE is this header followed by up to [`FIRMWARE_CHUNK_MAX`]
 /// bytes of the image, so its length varies too.
@@ -81,6 +93,8 @@ pub const CAP_FIRMWARE_UPDATE: u16 = 1 << 2;
 /// DRIVE_SERVICE UPDATE_FIRMWARE: the robot carries its drives' firmware and
 /// puts it on a drive that runs another.
 pub const CAP_DRIVE_FIRMWARE: u16 = 1 << 3;
+/// CALIBRATION_READ: the robot hands out the calibration it runs with.
+pub const CAP_CALIBRATION_READ: u16 = 1 << 4;
 
 // TELEMETRY state_flags bits.
 pub const FLAG_STOPPING: u8 = 1 << 0;
@@ -475,6 +489,29 @@ pub struct UrdfChunkMsg {
     pub urdf_hash: u32,
 }
 
+/// Asks for the robot's calibration record from `offset` on: what its calibration
+/// run measured of this unit (gravity, friction, inertia), as the robot uses it now.
+/// Answered with one CALIBRATION_CHUNK; read-only and stateless like URDF_READ.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CalibrationReadMsg {
+    pub token: u32,
+    pub offset: u32,
+}
+
+/// The fixed part of a CALIBRATION_CHUNK; the record's bytes come alongside, from
+/// [`parse_calibration_chunk`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CalibrationChunkMsg {
+    pub token: u32,
+    /// The whole record, in bytes.
+    pub total_len: u32,
+    /// Where this chunk's bytes sit in it. At or past `total_len` the chunk carries none.
+    pub offset: u32,
+    /// [`urdf_hash`] (FNV-1a) of the whole record, the same in every chunk: it changes
+    /// when a calibration run stores a new one.
+    pub hash: u32,
+}
+
 /// FNV-1a over the URDF bytes, as carried in every URDF_CHUNK.
 pub fn urdf_hash(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
@@ -561,6 +598,7 @@ pub enum HostMsg {
     Config(SessionConfigMsg),
     DriveService(DriveServiceMsg),
     UrdfRead(UrdfReadMsg),
+    CalibrationRead(CalibrationReadMsg),
     FirmwareApply(FirmwareApplyMsg),
     FirmwareConfirm(FirmwareConfirmMsg),
 }
@@ -660,6 +698,58 @@ pub struct InfoMsg {
     pub watchdog_ticks: u16,
     /// Gravity compensation in force: 1 = ON (default), 0 = OFF (pure torque mode).
     pub gravity_comp: u8,
+    /// The first drive that went into fault since the robot started, with what it said;
+    /// [`DriveFaultNote::NONE`] while none has. The cause of a `FAULT_DRIVE_FAULT` that
+    /// cleared again, as the drive reported it then.
+    pub first_drive_fault: DriveFaultNote,
+    /// How often a drive went into fault since the robot started (saturating).
+    pub drive_faults: u16,
+    /// The longest the robot's control cycle has computed since it started [µs]
+    /// (of its 500 µs at 2 kHz); 0: not measured.
+    pub cycle_max_us: u16,
+    /// The lowest supply voltage a drive reported since the robot started [V]; 0: none
+    /// reported (EtherCAT drives do not).
+    pub supply_min: f32,
+    /// The first drive that gave less torque than it was asked for since the robot
+    /// started, at its power (the supply) or its speed: `code`'s low byte its `LIMIT_*`
+    /// bits then, the high byte every `LIMIT_*` bit any drive reported since the robot
+    /// started (the thermal ones too, which a drive can report at rest). The arm 0 while
+    /// none gave way to power or speed (the high byte is kept even then).
+    pub first_drive_limit: DriveFaultNote,
+    /// How many of the drives' reports said so since the robot started (saturating; a
+    /// CAN FD drive reports this about every 4 ms).
+    pub drive_limits: u16,
+}
+
+/// Why a drive gives less torque than it was asked for ([`InfoMsg::first_drive_limit`]'s
+/// `code`), one bit each: its board too hot,
+pub const LIMIT_BOARD_HOT: u16 = 1;
+/// its motor too hot,
+pub const LIMIT_MOTOR_HOT: u16 = 1 << 1;
+/// the supply: its voltage sagging, or the drive at its power,
+pub const LIMIT_POWER: u16 = 1 << 2;
+/// the motor at its speed,
+pub const LIMIT_SPEED: u16 = 1 << 3;
+/// more torque asked for than the drive is built to give (the command's, not counted as a
+/// reason of the drive's own).
+pub const LIMIT_TORQUE: u16 = 1 << 4;
+
+/// A drive going into fault, as INFO keeps the first of them ([`InfoMsg::first_drive_fault`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriveFaultNote {
+    /// 0: none, 1: left arm, 2: right arm.
+    pub arm: u8,
+    /// The joint's drive, 1..=7; 8: the arm's gripper.
+    pub drive: u8,
+    /// The drive's error code as it reported it (the ruvion CAN FD drives' code; 0 where
+    /// the bus does not carry one, as EtherCAT's cyclic data does not).
+    pub code: u16,
+    /// The robot's 2 kHz tick when it was seen (TELEMETRY's `tick`).
+    pub tick: u32,
+}
+
+impl DriveFaultNote {
+    pub const NONE: Self = Self { arm: 0, drive: 0, code: 0, tick: 0 };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -871,6 +961,9 @@ pub fn parse_host(buf: &[u8]) -> Option<HostMsg> {
         MSG_URDF_READ if buf.len() == URDF_READ_LEN => {
             Some(HostMsg::UrdfRead(UrdfReadMsg { token: u32_at(buf, 4), offset: u32_at(buf, 8) }))
         }
+        MSG_CALIBRATION_READ if buf.len() == CALIBRATION_READ_LEN => {
+            Some(HostMsg::CalibrationRead(CalibrationReadMsg { token: u32_at(buf, 4), offset: u32_at(buf, 8) }))
+        }
         MSG_FIRMWARE_APPLY if buf.len() == FIRMWARE_APPLY_LEN => Some(HostMsg::FirmwareApply(FirmwareApplyMsg {
             token: u32_at(buf, 4),
             arm: Arm::from_index(buf[8])?,
@@ -938,6 +1031,26 @@ pub fn parse_urdf_chunk(buf: &[u8]) -> Option<(UrdfChunkMsg, &[u8])> {
     Some((m, data))
 }
 
+/// Parse a CALIBRATION_CHUNK into its fixed part and the bytes it carries, like
+/// [`parse_urdf_chunk`].
+pub fn parse_calibration_chunk(buf: &[u8]) -> Option<(CalibrationChunkMsg, &[u8])> {
+    if checked_type(buf)? != MSG_CALIBRATION_CHUNK || buf.len() < CALIBRATION_CHUNK_HEADER_LEN {
+        return None;
+    }
+    let data = &buf[CALIBRATION_CHUNK_HEADER_LEN..];
+    let m = CalibrationChunkMsg {
+        token: u32_at(buf, 4),
+        total_len: u32_at(buf, 8),
+        offset: u32_at(buf, 12),
+        hash: u32_at(buf, 16),
+    };
+    let end = (m.offset as u64) + data.len() as u64;
+    if data.len() > CALIBRATION_CHUNK_MAX || (!data.is_empty() && end > m.total_len as u64) {
+        return None;
+    }
+    Some((m, data))
+}
+
 /// Parse a robot→host datagram (the host tool's RX path; also the round-trip tests).
 pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
     match checked_type(buf)? {
@@ -957,7 +1070,7 @@ pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
             left_gripper: gripper_telemetry_at(buf, GRIPPER_TELEMETRY_AT)?,
             right_gripper: gripper_telemetry_at(buf, GRIPPER_TELEMETRY_AT + GRIPPER_TELEMETRY_LEN)?,
         })),
-        MSG_INFO if buf.len() == INFO_LEN => Some(RobotMsg::Info(InfoMsg {
+        MSG_INFO if buf.len() == INFO_LEN || buf.len() == INFO_LEN_ALPHA5 => Some(RobotMsg::Info(InfoMsg {
             token: u32_at(buf, 4),
             protocol_minor: buf[8],
             // byte 9 reserved.
@@ -982,6 +1095,20 @@ pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
             stream_divider: u16_at(buf, 232),
             watchdog_ticks: u16_at(buf, 234),
             gravity_comp: buf[236],
+            first_drive_fault: if buf.len() == INFO_LEN {
+                DriveFaultNote { arm: buf[237], drive: buf[238], code: u16_at(buf, 239), tick: u32_at(buf, 241) }
+            } else {
+                DriveFaultNote::NONE
+            },
+            drive_faults: if buf.len() == INFO_LEN { u16_at(buf, 245) } else { 0 },
+            cycle_max_us: if buf.len() == INFO_LEN { u16_at(buf, 247) } else { 0 },
+            supply_min: if buf.len() == INFO_LEN { f32::from(u16_at(buf, 249)) / 100.0 } else { 0.0 },
+            first_drive_limit: if buf.len() == INFO_LEN {
+                DriveFaultNote { arm: buf[251], drive: buf[252], code: u16_at(buf, 253), tick: u32_at(buf, 255) }
+            } else {
+                DriveFaultNote::NONE
+            },
+            drive_limits: if buf.len() == INFO_LEN { u16_at(buf, 259) } else { 0 },
         })),
         MSG_CONFIG_ACK if buf.len() == CONFIG_ACK_LEN => Some(RobotMsg::ConfigAck(ConfigAckMsg {
             token: u32_at(buf, 4),
@@ -1063,6 +1190,30 @@ pub fn encode_urdf_chunk(token: u32, offset: u32, urdf: &[u8], urdf_hash: u32, o
     Some(len)
 }
 
+pub fn encode_calibration_read(m: &CalibrationReadMsg, out: &mut [u8]) -> Option<usize> {
+    let b = out.get_mut(..CALIBRATION_READ_LEN)?;
+    put_header(b, MSG_CALIBRATION_READ);
+    put_u32(b, 4, m.token);
+    put_u32(b, 8, m.offset);
+    Some(CALIBRATION_READ_LEN)
+}
+
+/// The robot's answer to a CALIBRATION_READ: up to [`CALIBRATION_CHUNK_MAX`] bytes of
+/// `record` from `offset`, none at or past its end. `hash` is [`urdf_hash`]`(record)`.
+pub fn encode_calibration_chunk(token: u32, offset: u32, record: &[u8], hash: u32, out: &mut [u8]) -> Option<usize> {
+    let start = (offset as usize).min(record.len());
+    let data = &record[start..(start + CALIBRATION_CHUNK_MAX).min(record.len())];
+    let len = CALIBRATION_CHUNK_HEADER_LEN + data.len();
+    let b = out.get_mut(..len)?;
+    put_header(b, MSG_CALIBRATION_CHUNK);
+    put_u32(b, 4, token);
+    put_u32(b, 8, record.len() as u32);
+    put_u32(b, 12, offset);
+    put_u32(b, 16, hash);
+    b[CALIBRATION_CHUNK_HEADER_LEN..].copy_from_slice(data);
+    Some(len)
+}
+
 pub fn encode_query(m: &QueryMsg, out: &mut [u8]) -> Option<usize> {
     let b = out.get_mut(..QUERY_LEN)?;
     put_header(b, MSG_QUERY);
@@ -1130,6 +1281,18 @@ pub fn encode_info(m: &InfoMsg, out: &mut [u8]) -> Option<usize> {
     put_u16(b, 232, m.stream_divider);
     put_u16(b, 234, m.watchdog_ticks);
     b[236] = m.gravity_comp;
+    b[237] = m.first_drive_fault.arm;
+    b[238] = m.first_drive_fault.drive;
+    put_u16(b, 239, m.first_drive_fault.code);
+    put_u32(b, 241, m.first_drive_fault.tick);
+    put_u16(b, 245, m.drive_faults);
+    put_u16(b, 247, m.cycle_max_us);
+    put_u16(b, 249, (m.supply_min * 100.0 + 0.5).clamp(0.0, 65535.0) as u16);
+    b[251] = m.first_drive_limit.arm;
+    b[252] = m.first_drive_limit.drive;
+    put_u16(b, 253, m.first_drive_limit.code);
+    put_u32(b, 255, m.first_drive_limit.tick);
+    put_u16(b, 259, m.drive_limits);
     Some(INFO_LEN)
 }
 

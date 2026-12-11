@@ -75,6 +75,21 @@ fn urdf_read_roundtrip() {
     let n = wire::encode_urdf_read(&m, &mut buf).unwrap();
     assert_eq!(n, wire::URDF_READ_LEN);
     assert_eq!(wire::parse_host(&buf[..n]), Some(HostMsg::UrdfRead(m)));
+
+    let m = wire::CalibrationReadMsg { token: 0x4341_4C49, offset: 1024 };
+    let n = wire::encode_calibration_read(&m, &mut buf).unwrap();
+    assert_eq!(n, wire::CALIBRATION_READ_LEN);
+    assert_eq!(wire::parse_host(&buf[..n]), Some(HostMsg::CalibrationRead(m)));
+    // A record longer than one chunk: the second chunk carries the rest, a third none.
+    let record: std::vec::Vec<u8> = (0..1232u32).map(|i| (i * 7) as u8).collect();
+    let hash = wire::urdf_hash(&record);
+    for (offset, carried) in [(0u32, 1024usize), (1024, 208), (1232, 0)] {
+        let n = wire::encode_calibration_chunk(9, offset, &record, hash, &mut buf).unwrap();
+        let (c, data) = wire::parse_calibration_chunk(&buf[..n]).unwrap();
+        assert_eq!(c, wire::CalibrationChunkMsg { token: 9, total_len: 1232, offset, hash });
+        assert_eq!(data, &record[offset as usize..offset as usize + carried]);
+        assert_eq!(wire::parse_urdf_chunk(&buf[..n]), None);
+    }
     // Exact length, like every fixed datagram.
     assert_eq!(wire::parse_host(&buf[..n - 1]), None);
     // 0x04 stays retired: the same bytes under the old type are dropped.
@@ -288,10 +303,19 @@ fn telemetry_info_ack_roundtrip() {
         watchdog_ticks: 40,
         hold_ticks: 40,
         gravity_comp: 0,
+        first_drive_fault: wire::DriveFaultNote { arm: 1, drive: 6, code: 14, tick: 0x0102_0304 },
+        drive_faults: 3,
+        cycle_max_us: 412,
+        supply_min: 22.5,
+        first_drive_limit: wire::DriveFaultNote { arm: 1, drive: 2, code: wire::LIMIT_POWER, tick: 0x0506_0708 },
+        drive_limits: 17,
     };
     let n = wire::encode_info(&i, &mut buf).unwrap();
     assert_eq!(n, wire::INFO_LEN);
     assert_eq!(wire::parse_robot(&buf[..n]), Some(RobotMsg::Info(i)));
+    // An INFO of firmware before alpha.6 reads too, without its drive faults.
+    let old = wire::InfoMsg { first_drive_fault: wire::DriveFaultNote::NONE, drive_faults: 0, cycle_max_us: 0, supply_min: 0.0, first_drive_limit: wire::DriveFaultNote::NONE, drive_limits: 0, ..i };
+    assert_eq!(wire::parse_robot(&buf[..wire::INFO_LEN_ALPHA5]), Some(RobotMsg::Info(old)));
 
     let a = wire::ConfigAckMsg {
         token: 5,

@@ -59,6 +59,8 @@ pub enum HostError {
     /// read, or its bytes do not match the hash the robot sent with them, or it
     /// is not text.
     Urdf(&'static str),
+    /// The calibration record the robot sent did not hold together.
+    Calibration(&'static str),
 }
 
 impl From<io::Error> for HostError {
@@ -98,6 +100,7 @@ impl core::fmt::Display for HostError {
             }
             Self::DoorwayBlocked(why) => write!(f, "timeout waiting for OPERATING — {why}"),
             Self::Urdf(why) => write!(f, "URDF: {why}"),
+            Self::Calibration(why) => write!(f, "calibration record: {why}"),
             Self::FaultLatched(bits) => write!(f, "fault latched: {bits:#06x}"),
             Self::CalibFailed(why) => write!(f, "calibration failed: {why:?}"),
             Self::NoTelemetry => write!(f, "no telemetry from the robot"),
@@ -196,6 +199,8 @@ struct State {
     service: Option<ServiceAckMsg>,
     /// The last URDF_CHUNK and its bytes.
     urdf_chunk: Option<(UrdfChunkMsg, Vec<u8>)>,
+    /// The last CALIBRATION_CHUNK and its bytes.
+    calibration_chunk: Option<(wire::CalibrationChunkMsg, Vec<u8>)>,
     firmware: Option<FirmwareAckMsg>,
     /// User-facing queue, drained by [`Robot::take_events`].
     events: VecDeque<Event>,
@@ -277,6 +282,7 @@ impl Robot {
                 ack: None,
                 service: None,
                 urdf_chunk: None,
+                calibration_chunk: None,
                 firmware: None,
                 events: VecDeque::new(),
                 recent: VecDeque::new(),
@@ -346,6 +352,60 @@ impl Robot {
             return Err(HostError::Urdf("the bytes do not match the robot's hash"));
         }
         String::from_utf8(urdf).map_err(|_| HostError::Urdf("not UTF-8 text"))
+    }
+
+    /// The robot's calibration record: what its calibration run measured of this unit
+    /// (gravity, friction, inertia), as the robot uses it now. Its bytes, as
+    /// docs/protocol.md lays them out; read like [`urdf`](Self::urdf) and checked against
+    /// the robot's hash. Read-only: it can be called in any mode. Only robots that report
+    /// [`wire::CAP_CALIBRATION_READ`] answer; others let it time out.
+    pub fn calibration(&self) -> Result<Vec<u8>, HostError> {
+        let mut record = Vec::new();
+        let mut first: Option<wire::CalibrationChunkMsg> = None;
+        loop {
+            let (m, data) = self.calibration_chunk(record.len() as u32)?;
+            let first = *first.get_or_insert(m);
+            if (m.total_len, m.hash) != (first.total_len, first.hash) {
+                return Err(HostError::Calibration("the record changed while it was being read"));
+            }
+            if data.is_empty() {
+                break;
+            }
+            record.extend_from_slice(&data);
+        }
+        let expected = first.map_or(0, |m| m.total_len) as usize;
+        if record.len() != expected || first.is_some_and(|m| wire::urdf_hash(&record) != m.hash) {
+            return Err(HostError::Calibration("the bytes do not match the robot's hash"));
+        }
+        Ok(record)
+    }
+
+    /// One CALIBRATION_READ → CALIBRATION_CHUNK round trip.
+    fn calibration_chunk(&self, offset: u32) -> Result<(wire::CalibrationChunkMsg, Vec<u8>), HostError> {
+        for _ in 0..RETRIES {
+            let token = {
+                let mut st = self.sh.m.lock().unwrap();
+                st.core.next_token()
+            };
+            let mut buf = [0u8; wire::MAX_LEN];
+            let n = wire::encode_calibration_read(&wire::CalibrationReadMsg { token, offset }, &mut buf).unwrap();
+            self.sh.sock.send(&buf[..n])?;
+            let deadline = Instant::now() + REPLY_WINDOW;
+            let mut st = self.sh.m.lock().unwrap();
+            loop {
+                if let Some((m, data)) = &st.calibration_chunk {
+                    if m.token == token && m.offset == offset {
+                        return Ok((*m, data.clone()));
+                    }
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                st = self.sh.cv.wait_timeout(st, left).unwrap().0;
+            }
+        }
+        Err(HostError::Timeout("CALIBRATION_CHUNK"))
     }
 
     /// One URDF_READ → URDF_CHUNK round trip.
@@ -1201,6 +1261,9 @@ fn rx_loop(sh: &Shared) {
             // The one robot datagram that carries borrowed bytes, so it is parsed on its own.
             if let Some((m, data)) = wire::parse_urdf_chunk(&buf[..n]) {
                 sh.m.lock().unwrap().urdf_chunk = Some((m, data.to_vec()));
+                sh.cv.notify_all();
+            } else if let Some((m, data)) = wire::parse_calibration_chunk(&buf[..n]) {
+                sh.m.lock().unwrap().calibration_chunk = Some((m, data.to_vec()));
                 sh.cv.notify_all();
             }
             continue;
