@@ -446,20 +446,7 @@ fn info(robot: &Robot) -> ExitCode {
         println!("supply        at least {:.2} V since the robot started (as the drives read it)", i.supply_min);
     }
     let l = i.first_drive_limit;
-    let why = |bits: u16| -> String {
-        let v: Vec<&str> = [
-            (wire::LIMIT_BOARD_HOT, "board hot"),
-            (wire::LIMIT_MOTOR_HOT, "motor hot"),
-            (wire::LIMIT_POWER, "power/supply"),
-            (wire::LIMIT_SPEED, "speed"),
-            (wire::LIMIT_TORQUE, "torque asked beyond the drive"),
-        ]
-        .into_iter()
-        .filter(|(b, _)| bits & b != 0)
-        .map(|(_, n)| n)
-        .collect();
-        if v.is_empty() { "none".into() } else { v.join(", ") }
-    };
+    let why = limits;
     if i.drive_limits == 0 {
         println!("drive limits  no drive at its power or speed since the robot started");
     } else {
@@ -662,6 +649,22 @@ fn service(robot: &Robot, arm: Arm, drive: u8, op: ServiceOp) -> ExitCode {
     }
 }
 
+/// `LIMIT_*` bits by name.
+fn limits(bits: u16) -> String {
+    let v: Vec<&str> = [
+        (wire::LIMIT_BOARD_HOT, "board hot"),
+        (wire::LIMIT_MOTOR_HOT, "motor hot"),
+        (wire::LIMIT_POWER, "power/supply"),
+        (wire::LIMIT_SPEED, "speed"),
+        (wire::LIMIT_TORQUE, "torque asked beyond the drive"),
+    ]
+    .into_iter()
+    .filter(|(b, _)| bits & b != 0)
+    .map(|(_, n)| n)
+    .collect();
+    if v.is_empty() { "none".into() } else { v.join(", ") }
+}
+
 fn describe(a: &ServiceAckMsg) -> String {
     let status = match a.status {
         wire::SVC_NONE => "no job".to_string(),
@@ -703,8 +706,25 @@ fn describe(a: &ServiceAckMsg) -> String {
         6 => "Fault",
         _ => "no reply",
     };
+    let h = &a.health;
+    let celsius = |c: Option<f32>| c.map_or("-".to_string(), |c| format!("{c:.0}"));
+    let volts = |v: Option<f32>| v.map_or("-".to_string(), |v| format!("{v:.2}"));
+    let mut health = String::new();
+    if *h != wire::DriveHealth::UNKNOWN {
+        health = format!(
+            "\n  board {} C, motor NTC {} C, winding {} C | supply {} V, lowest {} V",
+            celsius(h.board_celsius),
+            celsius(h.ntc_celsius),
+            celsius(h.winding_celsius),
+            volts(h.supply),
+            volts(h.supply_min),
+        );
+    }
+    if let Some(bits) = h.limited.filter(|&b| b != 0) {
+        health += &format!(", limited by {}", limits(u16::from(bits)));
+    }
     format!(
-        "drive {}: {status} | drive {state}, error {}, reads {:.2} deg",
+        "drive {}: {status} | drive {state}, error {}, reads {:.2} deg{health}",
         a.drive,
         a.drive_error,
         a.position.to_degrees()

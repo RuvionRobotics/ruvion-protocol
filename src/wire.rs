@@ -55,7 +55,10 @@ pub const INFO_LEN: usize = 261;
 pub const INFO_LEN_ALPHA5: usize = 237;
 pub const CONFIG_ACK_LEN: usize = 23;
 pub const DRIVE_SERVICE_LEN: usize = 12;
-pub const SERVICE_ACK_LEN: usize = 20;
+pub const SERVICE_ACK_LEN: usize = 28;
+/// SERVICE_ACK as firmware before alpha.7 sends it, without the drive's temperatures and
+/// supply: still read (they come out as unknown).
+pub const SERVICE_ACK_LEN_ALPHA6: usize = 20;
 pub const URDF_READ_LEN: usize = 12;
 /// A URDF_CHUNK is this header followed by up to [`URDF_CHUNK_MAX`] bytes of
 /// the URDF, so it is the one datagram whose length varies.
@@ -460,6 +463,59 @@ pub struct ServiceAckMsg {
     /// The drive's position as it reports it [rad, output side, within half a
     /// turn of its zero] — after a ZERO, this is what proves it.
     pub position: f32,
+    /// The drive's temperatures, supply and limits, as it last reported them.
+    pub health: DriveHealth,
+}
+
+/// How a drive is doing, as it reports it in turn with the others: each field `None`
+/// where the drive has not said (a bus that does not carry it, a drive without the
+/// sensor, firmware before alpha.7).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DriveHealth {
+    /// The drive's board [°C, whole degrees].
+    pub board_celsius: Option<f32>,
+    /// The motor's NTC [°C, whole degrees].
+    pub ntc_celsius: Option<f32>,
+    /// The motor's winding, from its resistance as the drive measures it [°C, whole degrees].
+    pub winding_celsius: Option<f32>,
+    /// The supply at the drive now [V, 10 mV steps].
+    pub supply: Option<f32>,
+    /// The lowest supply the drive reported since the robot started [V, 10 mV steps].
+    pub supply_min: Option<f32>,
+    /// What limits the drive now: `LIMIT_*` bits.
+    pub limited: Option<u8>,
+}
+
+impl DriveHealth {
+    pub const UNKNOWN: DriveHealth = DriveHealth {
+        board_celsius: None,
+        ntc_celsius: None,
+        winding_celsius: None,
+        supply: None,
+        supply_min: None,
+        limited: None,
+    };
+}
+
+/// A temperature on the wire: whole degrees, i8; `i8::MIN` for none.
+fn put_celsius(c: Option<f32>) -> u8 {
+    match c.filter(|c| c.is_finite()) {
+        Some(c) => (c + if c < 0.0 { -0.5 } else { 0.5 }).clamp(-127.0, 127.0) as i8 as u8,
+        None => i8::MIN as u8,
+    }
+}
+
+fn celsius_from(b: u8) -> Option<f32> {
+    (b as i8 != i8::MIN).then_some(f32::from(b as i8))
+}
+
+/// A voltage on the wire: u16 in 10 mV; 0 for none.
+fn put_volts(v: Option<f32>) -> u16 {
+    v.filter(|v| v.is_finite() && *v > 0.0).map_or(0, |v| (v * 100.0 + 0.5).clamp(1.0, 65535.0) as u16)
+}
+
+fn volts_from(raw: u16) -> Option<f32> {
+    (raw != 0).then_some(f32::from(raw) / 100.0)
 }
 
 /// Asks for the robot's URDF from `offset` on. The robot answers with one
@@ -1119,7 +1175,7 @@ pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
 
             gravity_comp: buf[22],
         })),
-        MSG_SERVICE_ACK if buf.len() == SERVICE_ACK_LEN => Some(RobotMsg::ServiceAck(ServiceAckMsg {
+        MSG_SERVICE_ACK if buf.len() == SERVICE_ACK_LEN || buf.len() == SERVICE_ACK_LEN_ALPHA6 => Some(RobotMsg::ServiceAck(ServiceAckMsg {
             token: u32_at(buf, 4),
             arm: Arm::from_index(buf[8])?,
             drive: buf[9],
@@ -1130,6 +1186,18 @@ pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
             drive_state: buf[14],
             drive_error: buf[15],
             position: f32_at(buf, 16)?,
+            health: if buf.len() == SERVICE_ACK_LEN {
+                DriveHealth {
+                    board_celsius: celsius_from(buf[20]),
+                    ntc_celsius: celsius_from(buf[21]),
+                    winding_celsius: celsius_from(buf[22]),
+                    limited: (buf[23] != 0xFF).then_some(buf[23]),
+                    supply: volts_from(u16_at(buf, 24)),
+                    supply_min: volts_from(u16_at(buf, 26)),
+                }
+            } else {
+                DriveHealth::UNKNOWN
+            },
         })),
         MSG_FIRMWARE_ACK if buf.len() == FIRMWARE_ACK_LEN => Some(RobotMsg::FirmwareAck(FirmwareAckMsg {
             token: u32_at(buf, 4),
@@ -1322,9 +1390,10 @@ pub fn encode_drive_service(m: &DriveServiceMsg, out: &mut [u8]) -> Option<usize
     Some(DRIVE_SERVICE_LEN)
 }
 
-/// SERVICE_ACK (20 B): header, token u32 @4, arm @8, drive @9, op @10,
+/// SERVICE_ACK (28 B): header, token u32 @4, arm @8, drive @9, op @10,
 /// status @11, reason @12, progress @13, drive_state @14, drive_error @15,
-/// position f32 @16.
+/// position f32 @16, board/NTC/winding °C i8 @20..23 (i8::MIN none), limited @23
+/// (0xFF none), supply @24 and its minimum @26 (u16, 10 mV, 0 none).
 pub fn encode_service_ack(m: &ServiceAckMsg, out: &mut [u8]) -> Option<usize> {
     let b = out.get_mut(..SERVICE_ACK_LEN)?;
     b.fill(0);
@@ -1339,6 +1408,13 @@ pub fn encode_service_ack(m: &ServiceAckMsg, out: &mut [u8]) -> Option<usize> {
     b[14] = m.drive_state;
     b[15] = m.drive_error;
     put_f32(b, 16, m.position);
+    let h = &m.health;
+    b[20] = put_celsius(h.board_celsius);
+    b[21] = put_celsius(h.ntc_celsius);
+    b[22] = put_celsius(h.winding_celsius);
+    b[23] = h.limited.unwrap_or(0xFF);
+    put_u16(b, 24, put_volts(h.supply));
+    put_u16(b, 26, put_volts(h.supply_min));
     Some(SERVICE_ACK_LEN)
 }
 

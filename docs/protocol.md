@@ -85,7 +85,7 @@ Common header, 4 bytes: `magic[2] = "LG"`, `version u8` (= MAJOR = 1),
 | 0x81 TELEMETRY | robot → host | 287 |
 | 0x82 INFO | robot → host | 261 |
 | 0x83 CONFIG_ACK | robot → host | 23 |
-| 0x85 SERVICE_ACK | robot → host | 20 |
+| 0x85 SERVICE_ACK | robot → host | 28 (20 before alpha.7) |
 | 0x86 URDF_CHUNK | robot → host | 20 .. 1044 |
 | 0x87 FIRMWARE_ACK | robot → host | 24 |
 | 0x8A CALIBRATION_CHUNK | robot → host | 20 .. 1044 |
@@ -286,7 +286,7 @@ CONFIG_ACK:
 
 The ack always reports the values in force, whatever the status.
 
-### DRIVE_SERVICE (0x05, 12 B) → SERVICE_ACK (0x85, 20 B)
+### DRIVE_SERVICE (0x05, 12 B) → SERVICE_ACK (0x85, 28 B)
 
 Optional: only robots with `CAP_DRIVE_SERVICE`. Maintenance of **one drive** of
 one arm — setting its zero or calibrating it — for robots whose drives can do
@@ -329,6 +329,14 @@ SERVICE_ACK:
 | 14 | drive_state | u8, the drive's own state code; 0xFF = no reply |
 | 15 | drive_error | u8, the drive's own error code; 0 = none |
 | 16 | position | f32, the drive's reading (rad, output side, within half a turn of its zero) |
+| 20 | board, NTC, winding | i8 ×3, °C: the drive's board, the motor's NTC, the motor's winding (from its resistance); -128 = not known |
+| 23 | limited | u8, what limits the drive now (the `LIMIT_*` bits of INFO); 0xFF = not known |
+| 24 | supply | u16, V × 100, at the drive now; 0 = not known |
+| 26 | supply_min | u16, V × 100, the lowest the drive reported since the robot started; 0 = not known |
+
+Firmware before alpha.7 sends the first 20 bytes only; a host reads them, the rest
+not known. The health fields come from the slow part of the drive's replies, which
+each drive sends in turn: they are a few cycles old.
 
 `reason` for *refused*: 1 robot not Idle or a fault is latched, 2 busy (another job
 is running), 3 no such drive or it does not answer, 4 the drive cannot be zeroed or

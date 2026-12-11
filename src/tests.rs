@@ -955,10 +955,23 @@ mod drive_service {
             drive_state: 2,
             drive_error: 16,
             position: -0.25,
+            health: wire::DriveHealth {
+                board_celsius: Some(31.0),
+                ntc_celsius: None,
+                winding_celsius: Some(-12.0),
+                supply: Some(23.65),
+                supply_min: Some(21.82),
+                limited: Some(wire::LIMIT_POWER as u8),
+            },
         };
         let n = wire::encode_service_ack(&a, &mut buf).unwrap();
         assert_eq!(n, wire::SERVICE_ACK_LEN);
         assert_eq!(wire::parse_robot(&buf[..n]), Some(RobotMsg::ServiceAck(a)));
+        // As firmware before alpha.7 sends it: the same, the drive's health unknown.
+        assert_eq!(
+            wire::parse_robot(&buf[..wire::SERVICE_ACK_LEN_ALPHA6]),
+            Some(RobotMsg::ServiceAck(ServiceAckMsg { health: wire::DriveHealth::UNKNOWN, ..a }))
+        );
         // A NaN position rejects the datagram, like every other float.
         buf[16..20].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
         assert_eq!(wire::parse_robot(&buf[..n]), None);
