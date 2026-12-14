@@ -35,7 +35,7 @@ The protocol version is `MAJOR.MINOR`.
 
 | Version | Content |
 |---|---|
-| 1.0 | COMMAND, TELEMETRY, QUERY → INFO, SESSION_CONFIG → CONFIG_ACK; optional DRIVE_SERVICE → SERVICE_ACK (`CAP_DRIVE_SERVICE`), URDF_READ → URDF_CHUNK (`CAP_URDF_READ`), FIRMWARE_WRITE, FIRMWARE_APPLY, FIRMWARE_CONFIRM → FIRMWARE_ACK (`CAP_FIRMWARE_UPDATE`), DRIVE_SERVICE op 5 UPDATE_FIRMWARE (`CAP_DRIVE_FIRMWARE`), CALIBRATION_READ → CALIBRATION_CHUNK (`CAP_CALIBRATION_READ`) |
+| 1.0 | COMMAND, TELEMETRY, QUERY → INFO, SESSION_CONFIG → CONFIG_ACK; optional DRIVE_SERVICE → SERVICE_ACK (`CAP_DRIVE_SERVICE`), URDF_READ → URDF_CHUNK (`CAP_URDF_READ`), FIRMWARE_WRITE, FIRMWARE_APPLY, FIRMWARE_CONFIRM → FIRMWARE_ACK (`CAP_FIRMWARE_UPDATE`), DRIVE_SERVICE op 5 UPDATE_FIRMWARE (`CAP_DRIVE_FIRMWARE`), CALIBRATION_READ → CALIBRATION_CHUNK (`CAP_CALIBRATION_READ`), SESSION_CONFIG `arms` (`CAP_ARM_SELECT`) |
 
 ## 2. Transport
 
@@ -211,8 +211,8 @@ INFO:
 |---|---|---|
 | 4 | token | u32, echoed |
 | 8 | protocol_minor | u8 (MAJOR is the header byte) |
-| 9 | reserved | 1 B |
-| 10 | capabilities | u16: b0 `CAP_DRIVE_SERVICE`, b1 `CAP_URDF_READ`, b2 `CAP_FIRMWARE_UPDATE`, b3 `CAP_DRIVE_FIRMWARE`, b4 `CAP_CALIBRATION_READ` |
+| 9 | active | u8: the connected arms in use, b0 left, b1 right (SESSION_CONFIG `arms`); 0: the robot does not say, all that are connected |
+| 10 | capabilities | u16: b0 `CAP_DRIVE_SERVICE`, b1 `CAP_URDF_READ`, b2 `CAP_FIRMWARE_UPDATE`, b3 `CAP_DRIVE_FIRMWARE`, b4 `CAP_CALIBRATION_READ`, b5 `CAP_ARM_SELECT` |
 | 12 | state, state_flags | u8, u8 (as in TELEMETRY) |
 | 14 | fault_bits | u16 |
 | 16 | build_id | u32, firmware build |
@@ -247,7 +247,7 @@ INFO:
 
 The limits are per joint of one arm (both arms of a robot share them).
 
-### SESSION_CONFIG (0x03, 19 B) → CONFIG_ACK (0x83, 23 B)
+### SESSION_CONFIG (0x03, 20 B) → CONFIG_ACK (0x83, 23 B)
 
 SESSION_CONFIG:
 
@@ -258,17 +258,27 @@ SESSION_CONFIG:
 | 12 | vel_derate | f32 | 0.2 .. 1 |
 | 16 | stream_divider | u16 | 2 .. 200 |
 | 18 | gravity_comp | u8 | 1 on, 2 off |
+| 19 | arms | u8 | the arms in use: 1 left, 2 right, 3 both. Only robots with `CAP_ARM_SELECT` |
 
 - **Partial update:** `0` in any field keeps its current value, so naming one field
   never moves another, and repeating a request changes nothing.
 - Applied **only while the arm is not energised** (Idle, no fault latched).
 - The config is **sticky robot state**: it holds across hosts coming and going
   until it is changed or the robot reboots. A reboot restores the defaults
-  (1.0, 1.0, 8, gravity compensation on), so a session without gravity
+  (1.0, 1.0, 8, gravity compensation on, both arms), so a session without gravity
   compensation never outlives the one that asked for it.
 - The derates only ever narrow the robot's envelope: `kp_max`, `kd_max` scale with
   `gain_derate`, `v_max` with `vel_derate`. `a_max` (the braking capability) does
   not derate.
+- **One arm alone.** An arm not in `arms` is not energised, its gripper neither: it
+  hangs, its drives stopped as in Idle. Its faults, its bus and a missing
+  calibration of it do not keep the other from operating and do not stop it. Its
+  share of a COMMAND is ignored; TELEMETRY goes on reporting what its drives say,
+  if they answer. The other arm still keeps clear of it, where it was last read (an
+  arm never read since the start: hanging at its zero). The choice takes effect in
+  Idle. Naming only arms the robot does not have is out of range.
+- A request that names no arms (`arms = 0`) is sent without the field, 19 B, which
+  is the whole message before alpha.8: older firmware takes it. A robot reads both.
 - `gravity_comp = off` removes the robot's gravity feed-forward (pure torque
   mode). The failure path is unchanged: a stop still ends in the drives' brake.
 
@@ -278,7 +288,8 @@ CONFIG_ACK:
 |---|---|---|
 | 4 | token | u32, echoed |
 | 8 | status | u8: 0 applied, 1 not Idle, 2 out of range |
-| 9 | reserved | 3 B |
+| 9 | arms | u8, in force: b0 left, b1 right; 0: the robot does not say |
+| 10 | reserved | 2 B |
 | 12 | gain_derate | f32, in force |
 | 16 | vel_derate | f32, in force |
 | 20 | stream_divider | u16, in force |

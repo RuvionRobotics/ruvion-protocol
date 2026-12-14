@@ -7,7 +7,8 @@
 pub const GAIN_DERATE_MIN: f32 = 0.1;
 pub const VEL_DERATE_MIN: f32 = 0.2;
 
-/// The session's live tunables — derate envelope, stream timing and gravity mode.
+/// The session's live tunables — derate envelope, stream timing, gravity mode and the
+/// arms in use.
 ///
 /// STICKY robot state, NOT tied to any connection: a SESSION_CONFIG applies it
 /// while IDLE and it is held (across bus reconnects, across host comings-and-
@@ -23,6 +24,8 @@ pub struct SessionConfig {
     /// 2 kHz ticks per message (the divider); rate = 2000/divider Hz.
     pub stream_divider: u16,
     pub gravity_comp: bool,
+    /// The arms in use (`wire::ARMS_*`): the others are not energised and stop nothing.
+    pub arms: u8,
 }
 
 
@@ -34,6 +37,7 @@ impl SessionConfig {
         vel_derate: 1.0,
         stream_divider: 8,
         gravity_comp: true,
+        arms: crate::wire::ARMS_BOTH,
     };
 
     /// Merge a SESSION_CONFIG request onto this config, validating ranges.
@@ -83,6 +87,10 @@ impl SessionConfig {
             crate::wire::GRAV_COMP_OFF => false,
             _ => self.gravity_comp,
         };
+        let arms = if msg.arms == 0 { self.arms } else { msg.arms };
+        if arms & !crate::wire::ARMS_BOTH != 0 {
+            return None;
+        }
         if !(gain_derate.is_finite() && vel_derate.is_finite())
             || !(GAIN_DERATE_MIN..=1.0).contains(&gain_derate)
             || !(VEL_DERATE_MIN..=1.0).contains(&vel_derate)
@@ -90,7 +98,7 @@ impl SessionConfig {
         {
             return None;
         }
-        Some(Self { gain_derate, vel_derate, stream_divider, gravity_comp })
+        Some(Self { gain_derate, vel_derate, stream_divider, gravity_comp, arms })
     }
 }
 

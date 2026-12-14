@@ -59,6 +59,8 @@ pub enum HostError {
     /// read, or its bytes do not match the hash the robot sent with them, or it
     /// is not text.
     Urdf(&'static str),
+    /// The robot's firmware does not offer this (its INFO lacks the capability).
+    Unsupported(&'static str),
     /// The calibration record the robot sent did not hold together.
     Calibration(&'static str),
 }
@@ -74,6 +76,7 @@ impl core::fmt::Display for HostError {
         match self {
             Self::Io(e) => write!(f, "io: {e}"),
             Self::Timeout(what) => write!(f, "timeout waiting for {what}"),
+            Self::Unsupported(what) => write!(f, "the robot's firmware cannot {what}: update it"),
             Self::ConfigRejected { status, .. } => match *status {
                 wire::CONFIG_NOT_IDLE => write!(f, "config rejected: session not IDLE"),
                 wire::CONFIG_OUT_OF_RANGE => write!(f, "config rejected: value out of range"),
@@ -161,6 +164,10 @@ pub struct StreamConfig {
     /// own gravity hold). OFF only drops the controller feedforward; the failure
     /// path (quick-stop → eddy brake) is unchanged.
     pub gravity_comp: Option<bool>,
+    /// The arms in use (`wire::ARMS_LEFT`, `ARMS_RIGHT`, `ARMS_BOTH`), `None` = keep
+    /// current. An arm not in use is not energised, and its faults do not stop the
+    /// other. Only robots with `CAP_ARM_SELECT`.
+    pub arms: Option<u8>,
 }
 
 /// How many send timestamps to keep. At 1 kHz this is 64 ms of history — far
@@ -538,6 +545,10 @@ impl Robot {
     /// Apply session config (IDLE only, robot-enforced). On success the client
     /// stream re-paces itself to the acknowledged rate.
     pub fn configure(&self, cfg: StreamConfig) -> Result<ConfigAckMsg, HostError> {
+        // A robot without it would not answer at all.
+        if cfg.arms.is_some() && self.query()?.capabilities & wire::CAP_ARM_SELECT == 0 {
+            return Err(HostError::Unsupported("run with one arm alone"));
+        }
         for _ in 0..RETRIES {
             let token = {
                 let mut st = self.sh.m.lock().unwrap();
@@ -554,6 +565,7 @@ impl Robot {
                     Some(true) => wire::GRAV_COMP_ON,
                     Some(false) => wire::GRAV_COMP_OFF,
                 },
+                arms: cfg.arms.unwrap_or(0),
             };
             let mut buf = [0u8; wire::MAX_LEN];
             let n = wire::encode_session_config(&msg, &mut buf).unwrap();

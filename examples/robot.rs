@@ -78,6 +78,7 @@ fn usage() -> ExitCode {
          \x20 urdf [file]                        the URDF the robot runs, to the file or stdout\n\
          \x20 calibration [file]                 what the robot's calibration measured of it; its record to the file\n\
          \x20 gravity <on|off>                   gravity compensation, until the robot restarts (Idle only)\n\
+         \x20 arms <left|right|both>             the arms in use, until the robot restarts (Idle only)\n\
          \x20 watch                              joint positions, twice a second\n\
          \x20 status <left|right> <1..7>         a drive and its latest job\n\
          \x20 zero <left|right> <1..7>           store where the drive stands as its zero\n\
@@ -183,6 +184,12 @@ fn main() -> ExitCode {
         "gravity" => match args.get(1).map(String::as_str) {
             Some("on") => gravity(&robot, true),
             Some("off") => gravity(&robot, false),
+            _ => usage(),
+        },
+        "arms" => match args.get(1).map(String::as_str) {
+            Some("left") => select_arms(&robot, wire::ARMS_LEFT),
+            Some("right") => select_arms(&robot, wire::ARMS_RIGHT),
+            Some("both") => select_arms(&robot, wire::ARMS_BOTH),
             _ => usage(),
         },
         "watch" => watch(&robot),
@@ -396,6 +403,7 @@ fn info(robot: &Robot) -> ExitCode {
         (wire::CAP_FIRMWARE_UPDATE, "firmware update"),
         (wire::CAP_DRIVE_FIRMWARE, "drive firmware"),
         (wire::CAP_CALIBRATION_READ, "calibration read"),
+        (wire::CAP_ARM_SELECT, "arm selection"),
     ]
         .into_iter()
         .filter(|&(bit, _)| i.capabilities & bit != 0)
@@ -414,7 +422,7 @@ fn info(robot: &Robot) -> ExitCode {
         "build         {:#010x}, model {:#010x}",
         i.build_id, i.model_hash
     );
-    println!("arms          {}", arms(i.connected));
+    println!("arms          {}{}", arms(i.connected), if i.active == i.connected { String::new() } else { format!(" (in use: {})", arms(i.active)) });
     println!("calibrated    {}", arms(i.calib_present));
     println!(
         "stream        {} Hz (divider {}), holds after {} ms, stops after {} ms without a command, gravity comp {}",
@@ -527,14 +535,28 @@ fn calibration(robot: &Robot, file: Option<&str>) -> ExitCode {
 /// gravity calibration.
 fn gravity(robot: &Robot, on: bool) -> ExitCode {
     let cfg = ruvion_protocol::host::StreamConfig {
-        gain_derate: None,
-        vel_derate: None,
-        stream_divider: 0,
         gravity_comp: Some(on),
+        ..Default::default()
     };
     match robot.configure(cfg) {
         Ok(ack) => {
             println!("gravity comp {}", if ack.gravity_comp != 0 { "on" } else { "off" });
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The arms in use (SESSION_CONFIG). Sticky on the robot until it restarts; only taken while
+/// it is Idle. The arm left out is not energised, and its faults do not stop the other.
+fn select_arms(robot: &Robot, mask: u8) -> ExitCode {
+    let cfg = ruvion_protocol::host::StreamConfig { arms: Some(mask), ..Default::default() };
+    match robot.configure(cfg) {
+        Ok(ack) => {
+            println!("arms in use   {}", arms(ack.arms));
             ExitCode::SUCCESS
         }
         Err(e) => {

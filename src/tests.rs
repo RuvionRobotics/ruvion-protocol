@@ -62,9 +62,15 @@ fn query_and_config_roundtrip() {
         vel_derate: 0.8,
         stream_divider: 4,
         gravity_comp: wire::GRAV_COMP_OFF,
+        arms: wire::ARMS_RIGHT,
     };
     let n = wire::encode_session_config(&c, &mut buf).unwrap();
     assert_eq!(n, wire::SESSION_CONFIG_LEN);
+    assert_eq!(wire::parse_host(&buf[..n]), Some(HostMsg::Config(c)));
+    // Naming no arms it is the message older firmware takes, and an older host's reads.
+    let c = wire::SessionConfigMsg { arms: 0, ..c };
+    let n = wire::encode_session_config(&c, &mut buf).unwrap();
+    assert_eq!(n, wire::SESSION_CONFIG_LEN_ALPHA7);
     assert_eq!(wire::parse_host(&buf[..n]), Some(HostMsg::Config(c)));
 }
 
@@ -290,6 +296,7 @@ fn telemetry_info_ack_roundtrip() {
         model_hash: 0x5555_AAAA,
         connected: 0b10,
         calib_present: 0b10,
+        active: 0b10,
         tau_limit: TAU,
         v_max: VMAX,
         a_max: AMAX,
@@ -317,6 +324,11 @@ fn telemetry_info_ack_roundtrip() {
     let old = wire::InfoMsg { first_drive_fault: wire::DriveFaultNote::NONE, drive_faults: 0, cycle_max_us: 0, supply_min: 0.0, first_drive_limit: wire::DriveFaultNote::NONE, drive_limits: 0, ..i };
     assert_eq!(wire::parse_robot(&buf[..wire::INFO_LEN_ALPHA5]), Some(RobotMsg::Info(old)));
 
+    // One that does not say which arms are in use: all it has.
+    let both = wire::InfoMsg { connected: 0b11, active: 0, ..i };
+    let n = wire::encode_info(&both, &mut buf).unwrap();
+    assert_eq!(wire::parse_robot(&buf[..n]), Some(RobotMsg::Info(wire::InfoMsg { active: 0b11, ..both })));
+
     let a = wire::ConfigAckMsg {
         token: 5,
         status: wire::CONFIG_OK,
@@ -324,6 +336,7 @@ fn telemetry_info_ack_roundtrip() {
         vel_derate: 1.0,
         stream_divider: 2,
         gravity_comp: 1,
+        arms: wire::ARMS_LEFT,
     };
     let n = wire::encode_config_ack(&a, &mut buf).unwrap();
     assert_eq!(n, wire::CONFIG_ACK_LEN);
@@ -790,6 +803,7 @@ fn config_merge_validates_and_keeps() {
         vel_derate: v,
         stream_divider: div,
         gravity_comp: grav,
+        arms: 0,
     };
     // Everything named at once.
     let m = base.merge(&msg(0.5, 0.5, 20, GRAV_COMP_OFF)).unwrap();
@@ -799,7 +813,8 @@ fn config_merge_validates_and_keeps() {
             gain_derate: 0.5,
             vel_derate: 0.5,
             stream_divider: 20,
-            gravity_comp: false
+            gravity_comp: false,
+            arms: wire::ARMS_BOTH,
         }
     );
     // 0 / KEEP keeps the current value — for EVERY field, derates included.
@@ -808,6 +823,7 @@ fn config_merge_validates_and_keeps() {
         vel_derate: 0.6,
         stream_divider: 20,
         gravity_comp: false,
+        arms: wire::ARMS_LEFT,
     };
     let m = cur.merge(&msg(0.0, 0.0, 0, GRAV_COMP_KEEP)).unwrap();
     assert_eq!(m, cur, "an all-keep config is a no-op");
@@ -1100,4 +1116,23 @@ mod drive_service {
         }
         assert!(enabled);
     }
+}
+
+#[test]
+fn config_names_the_arms_in_use() {
+    use crate::config::SessionConfig;
+    let msg = |arms| wire::SessionConfigMsg {
+        token: 0,
+        gain_derate: 0.0,
+        vel_derate: 0.0,
+        stream_divider: 0,
+        gravity_comp: wire::GRAV_COMP_KEEP,
+        arms,
+    };
+    assert_eq!(SessionConfig::DEFAULT.arms, wire::ARMS_BOTH, "a restart has both again");
+    let one = SessionConfig::DEFAULT.merge(&msg(wire::ARMS_LEFT)).unwrap();
+    assert_eq!(one, SessionConfig { arms: wire::ARMS_LEFT, ..SessionConfig::DEFAULT });
+    assert_eq!(one.merge(&msg(0)), Some(one));
+    assert_eq!(one.merge(&msg(wire::ARMS_BOTH)), Some(SessionConfig::DEFAULT));
+    assert_eq!(one.merge(&msg(0b100)), None);
 }

@@ -47,7 +47,10 @@ pub const MSG_CALIBRATION_CHUNK: u8 = 0x8A;
 
 pub const COMMAND_LEN: usize = 352;
 pub const QUERY_LEN: usize = 8;
-pub const SESSION_CONFIG_LEN: usize = 19;
+pub const SESSION_CONFIG_LEN: usize = 20;
+/// A SESSION_CONFIG without `arms`, as before alpha.8: what a host sends that names no
+/// arms, so that older firmware takes it.
+pub const SESSION_CONFIG_LEN_ALPHA7: usize = 19;
 pub const TELEMETRY_LEN: usize = 287;
 pub const INFO_LEN: usize = 261;
 /// INFO as firmware before alpha.6 sends it, without the drive faults: still read (they
@@ -98,6 +101,9 @@ pub const CAP_FIRMWARE_UPDATE: u16 = 1 << 2;
 pub const CAP_DRIVE_FIRMWARE: u16 = 1 << 3;
 /// CALIBRATION_READ: the robot hands out the calibration it runs with.
 pub const CAP_CALIBRATION_READ: u16 = 1 << 4;
+/// SESSION_CONFIG `arms`: the robot runs with one of its arms alone, the other
+/// not energised.
+pub const CAP_ARM_SELECT: u16 = 1 << 5;
 
 // TELEMETRY state_flags bits.
 pub const FLAG_STOPPING: u8 = 1 << 0;
@@ -314,7 +320,16 @@ pub struct SessionConfigMsg {
     /// drives' eddy brake) is unchanged and model-independent, so torque mode
     /// does not weaken the safe state.
     pub gravity_comp: u8,
+    /// The arms in use: bit 0 = left, bit 1 = right ([`ARMS_LEFT`], [`ARMS_RIGHT`],
+    /// [`ARMS_BOTH`]); 0 = keep current. An arm not in use is not energised, its gripper
+    /// neither, and its faults do not stop the other. Only robots with [`CAP_ARM_SELECT`].
+    pub arms: u8,
 }
+
+/// The arms in use ([`SessionConfigMsg::arms`]), one bit each as in INFO's `connected`.
+pub const ARMS_LEFT: u8 = 1 << 0;
+pub const ARMS_RIGHT: u8 = 1 << 1;
+pub const ARMS_BOTH: u8 = ARMS_LEFT | ARMS_RIGHT;
 
 /// SessionConfigMsg::gravity_comp tri-state values.
 pub const GRAV_COMP_KEEP: u8 = 0;
@@ -736,6 +751,9 @@ pub struct InfoMsg {
     /// Connected arms, bit 0 = left, bit 1 = right (same encoding for `calib_present`).
     pub connected: u8,
     pub calib_present: u8,
+    /// The connected arms in use, same encoding: the others are not energised
+    /// ([`SessionConfigMsg::arms`]). All that are connected where the robot does not say.
+    pub active: u8,
     /// Ticks without a command after which the arm stops following and holds.
     pub hold_ticks: u16,
     pub tau_limit: [f32; 7],
@@ -818,6 +836,8 @@ pub struct ConfigAckMsg {
     pub stream_divider: u16,
     /// Gravity compensation in force (read-back): 1 = ON, 0 = OFF.
     pub gravity_comp: u8,
+    /// The arms in use (read-back, `ARMS_*`); 0: the robot does not say (before alpha.8).
+    pub arms: u8,
 }
 
 /// Any valid robot→host datagram (host-side parsing; the robot only encodes these).
@@ -993,13 +1013,14 @@ pub fn parse_host(buf: &[u8]) -> Option<HostMsg> {
             }))
         }
         MSG_QUERY if buf.len() == QUERY_LEN => Some(HostMsg::Query(QueryMsg { token: u32_at(buf, 4) })),
-        MSG_SESSION_CONFIG if buf.len() == SESSION_CONFIG_LEN => {
+        MSG_SESSION_CONFIG if buf.len() == SESSION_CONFIG_LEN || buf.len() == SESSION_CONFIG_LEN_ALPHA7 => {
             Some(HostMsg::Config(SessionConfigMsg {
                 token: u32_at(buf, 4),
                 gain_derate: f32_at(buf, 8)?,
                 vel_derate: f32_at(buf, 12)?,
                 stream_divider: u16_at(buf, 16),
                 gravity_comp: buf[18],
+                arms: buf.get(19).copied().unwrap_or(0),
             }))
         }
         MSG_DRIVE_SERVICE if buf.len() == DRIVE_SERVICE_LEN => {
@@ -1138,6 +1159,7 @@ pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
             model_hash: u32_at(buf, 20),
             connected: buf[24],
             calib_present: buf[25],
+            active: if buf[9] == 0 { buf[24] } else { buf[9] },
             hold_ticks: u16_at(buf, 26),
             tau_limit: f32x7_at(buf, 28)?,
             v_max: f32x7_at(buf, 56)?,
@@ -1174,6 +1196,7 @@ pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
             stream_divider: u16_at(buf, 20),
 
             gravity_comp: buf[22],
+            arms: buf[9],
         })),
         MSG_SERVICE_ACK if buf.len() == SERVICE_ACK_LEN || buf.len() == SERVICE_ACK_LEN_ALPHA6 => Some(RobotMsg::ServiceAck(ServiceAckMsg {
             token: u32_at(buf, 4),
@@ -1290,14 +1313,18 @@ pub fn encode_query(m: &QueryMsg, out: &mut [u8]) -> Option<usize> {
 }
 
 pub fn encode_session_config(m: &SessionConfigMsg, out: &mut [u8]) -> Option<usize> {
-    let b = out.get_mut(..SESSION_CONFIG_LEN)?;
+    let len = if m.arms == 0 { SESSION_CONFIG_LEN_ALPHA7 } else { SESSION_CONFIG_LEN };
+    let b = out.get_mut(..len)?;
     put_header(b, MSG_SESSION_CONFIG);
     put_u32(b, 4, m.token);
     put_f32(b, 8, m.gain_derate);
     put_f32(b, 12, m.vel_derate);
     put_u16(b, 16, m.stream_divider);
     b[18] = m.gravity_comp;
-    Some(SESSION_CONFIG_LEN)
+    if let Some(arms) = b.get_mut(19) {
+        *arms = m.arms;
+    }
+    Some(len)
 }
 
 pub fn encode_telemetry(m: &TelemetryMsg, out: &mut [u8]) -> Option<usize> {
@@ -1327,7 +1354,7 @@ pub fn encode_info(m: &InfoMsg, out: &mut [u8]) -> Option<usize> {
     put_header(b, MSG_INFO);
     put_u32(b, 4, m.token);
     b[8] = m.protocol_minor;
-    // byte 9 reserved, left zero by fill above.
+    b[9] = m.active;
     put_u16(b, 10, m.capabilities);
     b[12] = m.state;
     b[13] = m.state_flags;
@@ -1370,6 +1397,7 @@ pub fn encode_config_ack(m: &ConfigAckMsg, out: &mut [u8]) -> Option<usize> {
     put_header(b, MSG_CONFIG_ACK);
     put_u32(b, 4, m.token);
     b[8] = m.status;
+    b[9] = m.arms;
     put_f32(b, 12, m.gain_derate);
     put_f32(b, 16, m.vel_derate);
     put_u16(b, 20, m.stream_divider);
