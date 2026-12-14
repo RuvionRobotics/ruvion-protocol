@@ -105,7 +105,7 @@ impl core::fmt::Display for HostError {
             Self::Urdf(why) => write!(f, "URDF: {why}"),
             Self::Calibration(why) => write!(f, "calibration record: {why}"),
             Self::FaultLatched(bits) => write!(f, "fault latched: {bits:#06x}"),
-            Self::CalibFailed(why) => write!(f, "calibration failed: {why:?}"),
+            Self::CalibFailed(why) => write!(f, "calibration failed: {why}"),
             Self::NoTelemetry => write!(f, "no telemetry from the robot"),
         }
     }

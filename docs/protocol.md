@@ -643,7 +643,7 @@ b3 sensor, b4 calibration flash, b5 watchdog.
 | 2 | FAULT_LATCHED | fault_bits |
 | 3 | FAULT_CLEARED | |
 | 4 | CALIB_DONE | |
-| 5 | CALIB_FAILED | 1 stream lost, 2 fit rejected, 3 flash, 4 aborted by the host, 6 already calibrated this power cycle |
+| 5 | CALIB_FAILED | 1 stream lost, 2 fit rejected, 3 flash, 4 aborted by the host, 6 already calibrated this power cycle, 7 the arm the robot calibrates is not in use, 8 the other arm does not hang at home, at rest |
 | 6 | OPERATE_REJECTED | bits: 1 no calibration, 2 bus, 8 fault latched, 16 drive service running, 32 a drive runs other firmware than the robot carries for it |
 | 7 | CONFIG_APPLIED | |
 | 8 | CONFIG_REJECTED | |

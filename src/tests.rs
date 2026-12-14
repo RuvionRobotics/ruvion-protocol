@@ -887,6 +887,14 @@ fn client_swallows_first_contact_event_as_history() {
     let t = telem_with_event(8, wire::EVT_CALIB_FAILED, wire::CALIB_FAIL_ONCE_PER_BOOT);
     assert_eq!(c.on_telemetry(&t), Some(Event::CalibFailed(CalibFail::OncePerBoot)));
     assert_eq!(c.on_telemetry(&t), None);
+    for (seq, detail, why) in [
+        (9, wire::CALIB_FAIL_ARM_NOT_IN_USE, CalibFail::ArmNotInUse),
+        (10, wire::CALIB_FAIL_OTHER_ARM_NOT_HOME, CalibFail::OtherArmNotHome),
+        (11, 99, CalibFail::Other(99)),
+    ] {
+        let t = telem_with_event(seq, wire::EVT_CALIB_FAILED, detail);
+        assert_eq!(c.on_telemetry(&t), Some(Event::CalibFailed(why)));
+    }
 }
 
 #[test]

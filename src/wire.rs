@@ -153,6 +153,11 @@ pub const CALIB_FAIL_UNAVAILABLE: u16 = 5;
 /// Already calibrated this power cycle — power-cycle the robot to recalibrate
 /// (one successful run per boot, by design; aborted runs stay retryable).
 pub const CALIB_FAIL_ONCE_PER_BOOT: u16 = 6;
+/// The arm the robot's firmware calibrates is not in use (SESSION_CONFIG `arms`).
+pub const CALIB_FAIL_ARM_NOT_IN_USE: u16 = 7;
+/// The other arm does not hang at home, at rest: the run's motion was planned with it
+/// there, whether it is in use or not.
+pub const CALIB_FAIL_OTHER_ARM_NOT_HOME: u16 = 8;
 
 // EVT_OPERATE_REJECTED detail bits.
 pub const REJ_NO_CALIB: u16 = 1 << 0;

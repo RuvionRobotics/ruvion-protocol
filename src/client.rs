@@ -28,6 +28,10 @@ pub enum CalibFail {
     /// Already calibrated this power cycle — the run COMPLETED earlier; a
     /// power reset is required to calibrate again.
     OncePerBoot,
+    /// The arm this firmware calibrates is not in use.
+    ArmNotInUse,
+    /// The other arm does not hang at home, at rest, as the run was planned.
+    OtherArmNotHome,
     Other(u16),
 }
 
@@ -40,8 +44,29 @@ impl CalibFail {
             wire::CALIB_FAIL_ABORTED => Self::HostAbort,
             wire::CALIB_FAIL_UNAVAILABLE => Self::Unavailable,
             wire::CALIB_FAIL_ONCE_PER_BOOT => Self::OncePerBoot,
+            wire::CALIB_FAIL_ARM_NOT_IN_USE => Self::ArmNotInUse,
+            wire::CALIB_FAIL_OTHER_ARM_NOT_HOME => Self::OtherArmNotHome,
             other => Self::Other(other),
         }
+    }
+}
+
+impl core::fmt::Display for CalibFail {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Stream => "the command stream was lost during the run",
+            Self::Fit => "the fit was rejected as implausible",
+            Self::Flash => "the result could not be written to flash",
+            Self::HostAbort => "aborted by the host",
+            Self::Unavailable => "the robot cannot run it now, or its firmware has none",
+            Self::OncePerBoot => "already calibrated since the robot started; restart it to calibrate again",
+            Self::ArmNotInUse => "the arm this robot's firmware calibrates is not in use (see `arms` of the session config)",
+            Self::OtherArmNotHome => {
+                "the other arm does not hang at home: every joint of it has to be near 0 and at rest, \
+                 even when that arm is not in use"
+            }
+            Self::Other(code) => return write!(f, "reason {code}"),
+        })
     }
 }
 
