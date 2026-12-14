@@ -161,9 +161,10 @@ which); on an object the grip is the force less the spring where the jaws
 stand. The robot takes the force up at a limited rate, keeps the jaws' speed
 within a limit, brakes them only while they move, and clamps what its drive is
 asked for. The force at the jaws becomes the drive's torque through the
-gripper's linkage, so it presses alike over the whole stroke. A stream that
-stops (the watchdog) leaves it with no force: it opens. It is energised with
-its arm; `operate` starts it with no force. A gripper the arm does not have is
+gripper's linkage, so it presses alike over the whole stroke. A gap in
+the stream leaves it its force, as the arm holds where it is; when the host
+counts as gone (`watchdog_ticks`) it is stopped with the arm and no longer
+presses. It is energised with its arm; `operate` starts it with no force. A gripper the arm does not have is
 ignored.
 
 ### TELEMETRY (0x81, 287 B)
@@ -605,7 +606,7 @@ through the doorway.
 - A gap longer than `hold_ticks` (5 stream periods: 20 ms at 250 Hz): the arm
   stops following. Its references brake to a standstill within their limits, any
   τ_ff fades out, and it holds there with the commanded gains and gravity
-  compensation (`state_flags` b4). Nothing is latched and the mode stays: the
+  compensation (`state_flags` b4). A gripper keeps its force. Nothing is latched and the mode stays: the
   next COMMAND carries on from the held pose. A host that stutters makes the arm
   pause, nothing more.
 - No COMMAND for `watchdog_ticks` (300 ms on the Legatus, whatever the rate): the
