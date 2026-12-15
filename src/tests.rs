@@ -310,11 +310,11 @@ fn telemetry_info_ack_roundtrip() {
         watchdog_ticks: 40,
         hold_ticks: 40,
         gravity_comp: 0,
-        first_drive_fault: wire::DriveFaultNote { arm: 1, drive: 6, code: 14, tick: 0x0102_0304 },
+        first_drive_fault: wire::DriveFaultNote { arm: 1, drive: 6, code: 24, tick: 0x0102_0304, detail: -4321 },
         drive_faults: 3,
         cycle_max_us: 412,
         supply_min: 22.5,
-        first_drive_limit: wire::DriveFaultNote { arm: 1, drive: 2, code: wire::LIMIT_POWER, tick: 0x0506_0708 },
+        first_drive_limit: wire::DriveFaultNote { arm: 1, drive: 2, code: wire::LIMIT_POWER, tick: 0x0506_0708, detail: 0 },
         drive_limits: 17,
     };
     let n = wire::encode_info(&i, &mut buf).unwrap();
@@ -323,6 +323,9 @@ fn telemetry_info_ack_roundtrip() {
     // An INFO of firmware before alpha.6 reads too, without its drive faults.
     let old = wire::InfoMsg { first_drive_fault: wire::DriveFaultNote::NONE, drive_faults: 0, cycle_max_us: 0, supply_min: 0.0, first_drive_limit: wire::DriveFaultNote::NONE, drive_limits: 0, ..i };
     assert_eq!(wire::parse_robot(&buf[..wire::INFO_LEN_ALPHA5]), Some(RobotMsg::Info(old)));
+    // One of alpha.6 to .9 too, without the first fault's detail.
+    let alpha9 = wire::InfoMsg { first_drive_fault: wire::DriveFaultNote { detail: 0, ..i.first_drive_fault }, ..i };
+    assert_eq!(wire::parse_robot(&buf[..wire::INFO_LEN_ALPHA9]), Some(RobotMsg::Info(alpha9)));
 
     // One that does not say which arms are in use: all it has.
     let both = wire::InfoMsg { connected: 0b11, active: 0, ..i };
@@ -1143,4 +1146,23 @@ fn config_names_the_arms_in_use() {
     assert_eq!(one.merge(&msg(0)), Some(one));
     assert_eq!(one.merge(&msg(wire::ARMS_BOTH)), Some(SessionConfig::DEFAULT));
     assert_eq!(one.merge(&msg(0b100)), None);
+}
+
+/// The drive error codes and the details that measure something read as words.
+#[test]
+fn drive_errors_read_as_words() {
+    use wire::{drive_error_detail, drive_error_name, DriveErrorDetail};
+    assert_eq!(drive_error_name(14), "encoder signal weak");
+    assert_eq!(drive_error_name(24), "encoder frozen");
+    assert_eq!(drive_error_name(25), "encoder speed");
+    assert_eq!(drive_error_name(26), "unknown");
+    assert_eq!(drive_error_detail(14, 1210), Some(DriveErrorDetail::CoilAmplitude(1210)));
+    assert_eq!(drive_error_detail(24, -4321), Some(DriveErrorDetail::FrozenAt(61215)));
+    assert_eq!(drive_error_detail(25, 3), Some(DriveErrorDetail::InducedPercent(3)));
+    assert_eq!(drive_error_detail(25, 0), None);
+    assert_eq!(drive_error_detail(22, 7), None);
+    assert_eq!(
+        drive_error_detail(25, i16::MAX).unwrap().to_string(),
+        "the motor turned while the encoder stood"
+    );
 }

@@ -52,7 +52,10 @@ pub const SESSION_CONFIG_LEN: usize = 20;
 /// arms, so that older firmware takes it.
 pub const SESSION_CONFIG_LEN_ALPHA7: usize = 19;
 pub const TELEMETRY_LEN: usize = 287;
-pub const INFO_LEN: usize = 261;
+pub const INFO_LEN: usize = 263;
+/// INFO as firmware before alpha.10 sends it, without the first drive fault's detail: still
+/// read (it comes out as 0).
+pub const INFO_LEN_ALPHA9: usize = 261;
 /// INFO as firmware before alpha.6 sends it, without the drive faults: still read (they
 /// come out as none), so a host can update a robot that runs such firmware.
 pub const INFO_LEN_ALPHA5: usize = 237;
@@ -825,10 +828,84 @@ pub struct DriveFaultNote {
     pub code: u16,
     /// The robot's 2 kHz tick when it was seen (TELEMETRY's `tick`).
     pub tick: u32,
+    /// What the drive's check behind `code` measured, as [`drive_error_detail`] reads it; 0
+    /// for most codes, for a drive that does not send it, and in
+    /// [`InfoMsg::first_drive_limit`].
+    pub detail: i16,
 }
 
 impl DriveFaultNote {
-    pub const NONE: Self = Self { arm: 0, drive: 0, code: 0, tick: 0 };
+    pub const NONE: Self = Self { arm: 0, drive: 0, code: 0, tick: 0, detail: 0 };
+}
+
+/// A ruvion CAN FD drive's error code ([`DriveFaultNote::code`], DRIVE_SERVICE's
+/// `drive_error`) in words; "unknown" for one this protocol does not know.
+pub fn drive_error_name(code: u16) -> &'static str {
+    match code {
+        0 => "none",
+        1 => "command timeout",
+        2 => "CAN bus off",
+        3 => "watchdog reset",
+        4 => "undervoltage",
+        5 => "overvoltage",
+        6 => "3V3 supply",
+        7 => "board overtemperature",
+        8 => "NTC defective",
+        9 => "overcurrent",
+        10 => "current offset",
+        11 => "current sum",
+        12 => "phase open",
+        13 => "encoder communication",
+        14 => "encoder signal weak",
+        15 => "encoder jump",
+        16 => "encoder mismatch",
+        17 => "gate driver",
+        18 => "gate driver config",
+        19 => "overspeed",
+        20 => "calibration",
+        21 => "control overrun",
+        22 => "winding overtemperature",
+        23 => "motor overtemperature",
+        24 => "encoder frozen",
+        25 => "encoder speed",
+        _ => "unknown",
+    }
+}
+
+/// A drive fault's [`DriveFaultNote::detail`] in words, for the codes that measure something
+/// (`None` for the others, and for a detail of 0, which a drive sends that does not measure):
+///
+/// - 14 encoder signal weak: the weakest coil amplitude, of the 4096 the sensor holds near 3250;
+/// - 24 encoder frozen: the position the encoder kept sending, in its counts;
+/// - 25 encoder speed: the motor's induced voltage in percent of what the encoder's speed
+///   makes (about 0: the motor stood while the encoder said it turned; 32767: the other way).
+pub fn drive_error_detail(code: u16, detail: i16) -> Option<DriveErrorDetail> {
+    match (code, detail) {
+        (_, 0) => None,
+        (14, d) => Some(DriveErrorDetail::CoilAmplitude(d as u16)),
+        (24, d) => Some(DriveErrorDetail::FrozenAt(d as u16)),
+        (25, d) => Some(DriveErrorDetail::InducedPercent(d)),
+        _ => None,
+    }
+}
+
+/// See [`drive_error_detail`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveErrorDetail {
+    CoilAmplitude(u16),
+    FrozenAt(u16),
+    InducedPercent(i16),
+}
+
+impl core::fmt::Display for DriveErrorDetail {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::CoilAmplitude(a) => write!(f, "coil amplitude {a} (normal about 3250, limit 1400)"),
+            Self::FrozenAt(p) => write!(f, "the encoder kept sending position {p}"),
+            Self::InducedPercent(i16::MAX) => write!(f, "the motor turned while the encoder stood"),
+            Self::InducedPercent(p) => write!(f, "the motor's voltage gave {p} % of the encoder's speed"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1152,7 +1229,7 @@ pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
             left_gripper: gripper_telemetry_at(buf, GRIPPER_TELEMETRY_AT)?,
             right_gripper: gripper_telemetry_at(buf, GRIPPER_TELEMETRY_AT + GRIPPER_TELEMETRY_LEN)?,
         })),
-        MSG_INFO if buf.len() == INFO_LEN || buf.len() == INFO_LEN_ALPHA5 => Some(RobotMsg::Info(InfoMsg {
+        MSG_INFO if buf.len() == INFO_LEN || buf.len() == INFO_LEN_ALPHA9 || buf.len() == INFO_LEN_ALPHA5 => Some(RobotMsg::Info(InfoMsg {
             token: u32_at(buf, 4),
             protocol_minor: buf[8],
             // byte 9 reserved.
@@ -1178,20 +1255,26 @@ pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
             stream_divider: u16_at(buf, 232),
             watchdog_ticks: u16_at(buf, 234),
             gravity_comp: buf[236],
-            first_drive_fault: if buf.len() == INFO_LEN {
-                DriveFaultNote { arm: buf[237], drive: buf[238], code: u16_at(buf, 239), tick: u32_at(buf, 241) }
+            first_drive_fault: if buf.len() >= INFO_LEN_ALPHA9 {
+                DriveFaultNote {
+                    arm: buf[237],
+                    drive: buf[238],
+                    code: u16_at(buf, 239),
+                    tick: u32_at(buf, 241),
+                    detail: if buf.len() >= INFO_LEN { u16_at(buf, 261) as i16 } else { 0 },
+                }
             } else {
                 DriveFaultNote::NONE
             },
-            drive_faults: if buf.len() == INFO_LEN { u16_at(buf, 245) } else { 0 },
-            cycle_max_us: if buf.len() == INFO_LEN { u16_at(buf, 247) } else { 0 },
-            supply_min: if buf.len() == INFO_LEN { f32::from(u16_at(buf, 249)) / 100.0 } else { 0.0 },
-            first_drive_limit: if buf.len() == INFO_LEN {
-                DriveFaultNote { arm: buf[251], drive: buf[252], code: u16_at(buf, 253), tick: u32_at(buf, 255) }
+            drive_faults: if buf.len() >= INFO_LEN_ALPHA9 { u16_at(buf, 245) } else { 0 },
+            cycle_max_us: if buf.len() >= INFO_LEN_ALPHA9 { u16_at(buf, 247) } else { 0 },
+            supply_min: if buf.len() >= INFO_LEN_ALPHA9 { f32::from(u16_at(buf, 249)) / 100.0 } else { 0.0 },
+            first_drive_limit: if buf.len() >= INFO_LEN_ALPHA9 {
+                DriveFaultNote { arm: buf[251], drive: buf[252], code: u16_at(buf, 253), tick: u32_at(buf, 255), detail: 0 }
             } else {
                 DriveFaultNote::NONE
             },
-            drive_limits: if buf.len() == INFO_LEN { u16_at(buf, 259) } else { 0 },
+            drive_limits: if buf.len() >= INFO_LEN_ALPHA9 { u16_at(buf, 259) } else { 0 },
         })),
         MSG_CONFIG_ACK if buf.len() == CONFIG_ACK_LEN => Some(RobotMsg::ConfigAck(ConfigAckMsg {
             token: u32_at(buf, 4),
@@ -1393,6 +1476,7 @@ pub fn encode_info(m: &InfoMsg, out: &mut [u8]) -> Option<usize> {
     put_u16(b, 253, m.first_drive_limit.code);
     put_u32(b, 255, m.first_drive_limit.tick);
     put_u16(b, 259, m.drive_limits);
+    put_u16(b, 261, m.first_drive_fault.detail as u16);
     Some(INFO_LEN)
 }
 

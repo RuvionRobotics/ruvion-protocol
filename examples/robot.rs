@@ -443,9 +443,11 @@ fn info(robot: &Robot) -> ExitCode {
         };
         let drive = if f.drive == 8 { "the gripper".to_string() } else { format!("drive {}", f.drive) };
         println!(
-            "drive faults  {} since the robot started; the first: {arm} arm, {drive}, error {}, at tick {} ({:.1} s after start)",
+            "drive faults  {} since the robot started; the first: {arm} arm, {drive}, error {} ({}{}), at tick {} ({:.1} s after start)",
             i.drive_faults,
             f.code,
+            ruvion_protocol::wire::drive_error_name(f.code),
+            ruvion_protocol::wire::drive_error_detail(f.code, f.detail).map_or(String::new(), |d| format!(": {d}")),
             f.tick,
             f.tick as f64 / 2000.0
         );
@@ -746,9 +748,10 @@ fn describe(a: &ServiceAckMsg) -> String {
         health += &format!(", limited by {}", limits(u16::from(bits)));
     }
     format!(
-        "drive {}: {status} | drive {state}, error {}, reads {:.2} deg{health}",
+        "drive {}: {status} | drive {state}, error {} ({}), reads {:.2} deg{health}",
         a.drive,
         a.drive_error,
+        ruvion_protocol::wire::drive_error_name(u16::from(a.drive_error)),
         a.position.to_degrees()
     )
 }

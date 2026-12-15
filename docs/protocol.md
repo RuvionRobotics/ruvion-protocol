@@ -83,7 +83,7 @@ Common header, 4 bytes: `magic[2] = "LG"`, `version u8` (= MAJOR = 1),
 | 0x09 FIRMWARE_CONFIRM | host → robot | 16 |
 | 0x0A CALIBRATION_READ | host → robot | 12 |
 | 0x81 TELEMETRY | robot → host | 287 |
-| 0x82 INFO | robot → host | 261 |
+| 0x82 INFO | robot → host | 263 |
 | 0x83 CONFIG_ACK | robot → host | 23 |
 | 0x85 SERVICE_ACK | robot → host | 28 (20 before alpha.7) |
 | 0x86 URDF_CHUNK | robot → host | 20 .. 1044 |
@@ -201,7 +201,7 @@ measured torque: on an object, the grip) [N].
 replaces it, and the host deduplicates by `evt_seq`. Lasting conditions are also
 in `state_flags` / `fault_bits`.
 
-### QUERY (0x02, 8 B) → INFO (0x82, 261 B)
+### QUERY (0x02, 8 B) → INFO (0x82, 263 B)
 
 QUERY: `token u32` at offset 4. Read-only; the robot answers at any time, also
 with its drives off, and commits nothing.
@@ -245,6 +245,11 @@ INFO:
 | 253 | first_drive_limit.code | u16: low byte why it gave way then, high byte every bit any drive reported since the robot started (also with arm 0); one bit each: 1 board hot, 2 motor hot, 4 power (the supply sagging, or the drive at its power), 8 speed, 16 more torque asked than the drive gives |
 | 255 | first_drive_limit.tick | u32: the robot's tick then |
 | 259 | drive_limits | u16: how many drive reports said power or speed since the robot started (saturating; a CAN FD drive reports about every 4 ms) |
+| 261 | first_drive_fault.detail | i16: what the drive's check behind `first_drive_fault.code` measured; 0 for most codes and where the drive does not send it. 14 encoder signal weak: the weakest coil amplitude (u16, of 4096; normal about 3250, the limit 1400); 24 encoder frozen: the position the encoder kept sending (u16, its counts); 25 encoder speed: the motor's induced voltage in percent of what the encoder's speed makes (about 0: the motor stood while the encoder said it turned; 32767: it turned while the encoder stood) |
+
+The drive error codes (`first_drive_fault.code`, DRIVE_SERVICE's `drive_error`) of the ruvion CAN FD drives: 0 none, 1 command timeout, 2 CAN bus off, 3 watchdog reset, 4 undervoltage, 5 overvoltage, 6 3V3 supply, 7 board overtemperature, 8 NTC defective, 9 overcurrent, 10 current offset, 11 current sum, 12 phase open, 13 encoder communication (the encoder does not answer), 14 encoder signal weak, 15 encoder jump, 16 encoder mismatch, 17 gate driver, 18 gate driver config, 19 overspeed, 20 calibration, 21 control overrun, 22 winding overtemperature, 23 motor overtemperature, 24 encoder frozen, 25 encoder speed. Drives before alpha.10's time sent 14 for what 24 and 25 now say. `wire::drive_error_name` and `wire::drive_error_detail` read them.
+
+An INFO of 261 bytes (firmware before alpha.10) has no detail; it reads as 0.
 
 The limits are per joint of one arm (both arms of a robot share them).
 
