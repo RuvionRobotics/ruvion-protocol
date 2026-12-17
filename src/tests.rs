@@ -310,22 +310,38 @@ fn telemetry_info_ack_roundtrip() {
         watchdog_ticks: 40,
         hold_ticks: 40,
         gravity_comp: 0,
-        first_drive_fault: wire::DriveFaultNote { arm: 1, drive: 6, code: 24, tick: 0x0102_0304, detail: -4321 },
+        first_drive_fault: wire::DriveFaultNote { arm: 1, drive: 6, code: 17, tick: 0x0102_0304, cause: 2, detail: 0x0020_0201 },
         drive_faults: 3,
         cycle_max_us: 412,
         supply_min: 22.5,
-        first_drive_limit: wire::DriveFaultNote { arm: 1, drive: 2, code: wire::LIMIT_POWER, tick: 0x0506_0708, detail: 0 },
+        first_drive_limit: wire::DriveFaultNote { arm: 1, drive: 2, code: wire::LIMIT_POWER, tick: 0x0506_0708, cause: 0, detail: 0 },
         drive_limits: 17,
+        recent_drive_faults: {
+            let mut recent = [wire::DriveFaultNote::NONE; wire::RECENT_DRIVE_FAULTS];
+            recent[0] = wire::DriveFaultNote { arm: 1, drive: 6, code: 17, tick: 0x0102_0304, cause: 2, detail: 0x0020_0201 };
+            recent[1] = wire::DriveFaultNote { arm: 2, drive: 8, code: 25, tick: 0x0102_0400, cause: 0, detail: -3 };
+            recent[7] = wire::DriveFaultNote { arm: 1, drive: 1, code: 5, tick: u32::MAX, cause: 1, detail: 32_100 };
+            recent
+        },
     };
     let n = wire::encode_info(&i, &mut buf).unwrap();
     assert_eq!(n, wire::INFO_LEN);
     assert_eq!(wire::parse_robot(&buf[..n]), Some(RobotMsg::Info(i)));
     // An INFO of firmware before alpha.6 reads too, without its drive faults.
-    let old = wire::InfoMsg { first_drive_fault: wire::DriveFaultNote::NONE, drive_faults: 0, cycle_max_us: 0, supply_min: 0.0, first_drive_limit: wire::DriveFaultNote::NONE, drive_limits: 0, ..i };
+    let none = [wire::DriveFaultNote::NONE; wire::RECENT_DRIVE_FAULTS];
+    let old = wire::InfoMsg { first_drive_fault: wire::DriveFaultNote::NONE, drive_faults: 0, cycle_max_us: 0, supply_min: 0.0, first_drive_limit: wire::DriveFaultNote::NONE, drive_limits: 0, recent_drive_faults: none, ..i };
     assert_eq!(wire::parse_robot(&buf[..wire::INFO_LEN_ALPHA5]), Some(RobotMsg::Info(old)));
     // One of alpha.6 to .9 too, without the first fault's detail.
-    let alpha9 = wire::InfoMsg { first_drive_fault: wire::DriveFaultNote { detail: 0, ..i.first_drive_fault }, ..i };
+    let alpha9 = wire::InfoMsg { first_drive_fault: wire::DriveFaultNote { cause: 0, detail: 0, ..i.first_drive_fault }, recent_drive_faults: none, ..i };
     assert_eq!(wire::parse_robot(&buf[..wire::INFO_LEN_ALPHA9]), Some(RobotMsg::Info(alpha9)));
+    // One of alpha.10: the detail as an i16, no cause, none recent.
+    let alpha10 = wire::InfoMsg { first_drive_fault: wire::DriveFaultNote { cause: 0, detail: i32::from(i16::MAX), ..i.first_drive_fault }, ..alpha9 };
+    assert_eq!(wire::parse_robot(&buf[..wire::INFO_LEN_ALPHA10]), Some(RobotMsg::Info(alpha10)));
+    let small = wire::InfoMsg { first_drive_fault: wire::DriveFaultNote { detail: -4321, ..i.first_drive_fault }, ..i };
+    let n = wire::encode_info(&small, &mut buf).unwrap();
+    let alpha10 = wire::InfoMsg { first_drive_fault: wire::DriveFaultNote { cause: 0, ..small.first_drive_fault }, ..alpha9 };
+    assert_eq!(wire::parse_robot(&buf[..wire::INFO_LEN_ALPHA10]), Some(RobotMsg::Info(alpha10)));
+    assert_eq!(wire::parse_robot(&buf[..n]), Some(RobotMsg::Info(small)));
 
     // One that does not say which arms are in use: all it has.
     let both = wire::InfoMsg { connected: 0b11, active: 0, ..i };
@@ -1148,7 +1164,7 @@ fn config_names_the_arms_in_use() {
     assert_eq!(one.merge(&msg(0b100)), None);
 }
 
-/// The drive error codes and the details that measure something read as words.
+/// The drive error codes, and which check found one and what it measured, read as words.
 #[test]
 fn drive_errors_read_as_words() {
     use wire::{drive_error_detail, drive_error_name, DriveErrorDetail};
@@ -1156,13 +1172,32 @@ fn drive_errors_read_as_words() {
     assert_eq!(drive_error_name(24), "encoder frozen");
     assert_eq!(drive_error_name(25), "encoder speed");
     assert_eq!(drive_error_name(26), "unknown");
-    assert_eq!(drive_error_detail(14, 1210), Some(DriveErrorDetail::CoilAmplitude(1210)));
-    assert_eq!(drive_error_detail(24, -4321), Some(DriveErrorDetail::FrozenAt(61215)));
-    assert_eq!(drive_error_detail(25, 3), Some(DriveErrorDetail::InducedPercent(3)));
-    assert_eq!(drive_error_detail(25, 0), None);
-    assert_eq!(drive_error_detail(22, 7), None);
+    let text = |code, cause, value| drive_error_detail(code, cause, value).map(|d| d.to_string());
+    assert_eq!(drive_error_detail(14, 0, 1210), Some(DriveErrorDetail { code: 14, cause: 0, value: 1210 }));
+    assert_eq!(text(14, 0, 1210).unwrap(), "coil amplitude 1210 (normal about 3250, limit 1400)");
+    // An alpha.10 drive sent the frozen position as an i16.
+    assert_eq!(text(24, 0, -4321).unwrap(), "the encoder kept sending position 61215");
+    assert_eq!(text(24, 0, 61215).unwrap(), "the encoder kept sending position 61215");
+    assert_eq!(text(25, 0, 3).unwrap(), "the motor's voltage gave 3 % of the encoder's speed");
+    assert_eq!(text(25, 0, i32::from(i16::MAX)).unwrap(), "the motor turned while the encoder stood");
+    assert_eq!(drive_error_detail(25, 0, 0), None);
+    assert_eq!(drive_error_detail(1, 0, 7), None);
+    assert_eq!(drive_error_detail(26, 1, 7), None);
+    // The gate driver: VDS overcurrent on phase B's low side while running, the summary bits
+    // left out where a specific one says more.
     assert_eq!(
-        drive_error_detail(25, i16::MAX).unwrap().to_string(),
-        "the motor turned while the encoder stood"
+        text(17, 2, 1 << 10 | 1 << 9 | 1 << 2).unwrap(),
+        "while running: VDS overcurrent low side B (status 0x000604)"
     );
+    assert_eq!(text(17, 1, 1 << 10 | 1 << 17).unwrap(), "at the start: charge pump undervoltage (status 0x020400)");
+    assert_eq!(text(17, 2, 1 << 10).unwrap(), "while running: fault (status 0x000400)");
+    assert_eq!(text(18, 2, 3 << 16 | 0x3FF).unwrap(), "register 3 read back 0x03ff");
+    assert_eq!(text(4, 1, 17_840).unwrap(), "below the limit for 15 ms at 17.84 V");
+    assert_eq!(text(5, 2, 26_610).unwrap(), "the supply too high when the drive started, 26.61 V");
+    assert_eq!(text(9, 5, 4095).unwrap(), "phase B at the ADC's end (4095 counts)");
+    assert_eq!(text(9, 1, -36_200).unwrap(), "phase A at -36200 mA");
+    assert_eq!(text(7, 0, 853).unwrap(), "85.3 °C");
+    assert_eq!(text(13, 3, 4).unwrap(), "the magnet sensor not set up at the start: MA600 filter not taken");
+    assert_eq!(text(20, 11, 812).unwrap(), "a phase's resistance out of range: 812 mΩ");
+    assert_eq!(text(20, 2, 0).unwrap(), "the flash was not written");
 }

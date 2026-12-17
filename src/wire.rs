@@ -52,7 +52,15 @@ pub const SESSION_CONFIG_LEN: usize = 20;
 /// arms, so that older firmware takes it.
 pub const SESSION_CONFIG_LEN_ALPHA7: usize = 19;
 pub const TELEMETRY_LEN: usize = 287;
-pub const INFO_LEN: usize = 263;
+pub const INFO_LEN: usize = 372;
+/// INFO as firmware of alpha.10 sends it, with the first drive fault's detail as i16 and
+/// without its cause and the recent drive faults: still read (cause 0, none recent).
+pub const INFO_LEN_ALPHA10: usize = 263;
+/// How many of the latest drive faults INFO carries ([`InfoMsg::recent_drive_faults`]).
+pub const RECENT_DRIVE_FAULTS: usize = 8;
+/// Where they start in INFO, and the bytes each takes.
+const RECENT_DRIVE_FAULTS_AT: usize = 268;
+const DRIVE_FAULT_NOTE_LEN: usize = 13;
 /// INFO as firmware before alpha.10 sends it, without the first drive fault's detail: still
 /// read (it comes out as 0).
 pub const INFO_LEN_ALPHA9: usize = 261;
@@ -801,6 +809,10 @@ pub struct InfoMsg {
     /// How many of the drives' reports said so since the robot started (saturating; a
     /// CAN FD drive reports this about every 4 ms).
     pub drive_limits: u16,
+    /// The latest drive faults since the robot started, oldest first, up to
+    /// [`RECENT_DRIVE_FAULTS`]; the rest [`DriveFaultNote::NONE`]. Each with what its drive
+    /// said, as `first_drive_fault`. `drive_faults` says how many there were in all.
+    pub recent_drive_faults: [DriveFaultNote; RECENT_DRIVE_FAULTS],
 }
 
 /// Why a drive gives less torque than it was asked for ([`InfoMsg::first_drive_limit`]'s
@@ -828,14 +840,17 @@ pub struct DriveFaultNote {
     pub code: u16,
     /// The robot's 2 kHz tick when it was seen (TELEMETRY's `tick`).
     pub tick: u32,
-    /// What the drive's check behind `code` measured, as [`drive_error_detail`] reads it; 0
-    /// for most codes, for a drive that does not send it, and in
+    /// Which of the checks behind `code` found it, as [`drive_error_detail`] reads it: 0 for
+    /// a code with one check, for a drive that does not send it, and in
     /// [`InfoMsg::first_drive_limit`].
-    pub detail: i16,
+    pub cause: u8,
+    /// What that check measured, as [`drive_error_detail`] reads it; 0 where it measures
+    /// nothing, for a drive that does not send it, and in [`InfoMsg::first_drive_limit`].
+    pub detail: i32,
 }
 
 impl DriveFaultNote {
-    pub const NONE: Self = Self { arm: 0, drive: 0, code: 0, tick: 0, detail: 0 };
+    pub const NONE: Self = Self { arm: 0, drive: 0, code: 0, tick: 0, cause: 0, detail: 0 };
 }
 
 /// A ruvion CAN FD drive's error code ([`DriveFaultNote::code`], DRIVE_SERVICE's
@@ -872,38 +887,213 @@ pub fn drive_error_name(code: u16) -> &'static str {
     }
 }
 
-/// A drive fault's [`DriveFaultNote::detail`] in words, for the codes that measure something
-/// (`None` for the others, and for a detail of 0, which a drive sends that does not measure):
+/// A drive fault's [`DriveFaultNote::cause`] and [`DriveFaultNote::detail`] in words: which of
+/// the checks behind `code` found it and what it measured (`None` where the drive said neither,
+/// a drive before 2026-12-17 for most codes, or for a code this protocol does not know). The
+/// ruvion CAN FD drives' causes and units, as their manual lists them:
 ///
-/// - 14 encoder signal weak: the weakest coil amplitude, of the 4096 the sensor holds near 3250;
-/// - 24 encoder frozen: the position the encoder kept sending, in its counts;
-/// - 25 encoder speed: the motor's induced voltage in percent of what the encoder's speed
-///   makes (about 0: the motor stood while the encoder said it turned; 32767: the other way).
-pub fn drive_error_detail(code: u16, detail: i16) -> Option<DriveErrorDetail> {
-    match (code, detail) {
-        (_, 0) => None,
-        (14, d) => Some(DriveErrorDetail::CoilAmplitude(d as u16)),
-        (24, d) => Some(DriveErrorDetail::FrozenAt(d as u16)),
-        (25, d) => Some(DriveErrorDetail::InducedPercent(d)),
-        _ => None,
+/// - 4 undervoltage: 1 below the limit for 15 ms, 2 the supply gone; the bus [mV].
+/// - 5 overvoltage: 1 one sample at the 32 V trip, 2 too high already when its check ended
+///   (the supply set too high); the bus [mV].
+/// - 6 3V3 supply: 1 at the check, 2 while running; the analog supply [mV].
+/// - 7 board, 22 winding, 23 motor overtemperature: [0.1 °C].
+/// - 8 NTC defective: 1 the board's out of range [ADC counts], 2 the motor's reads nothing
+///   at the check [0.1 % of the supply], 3 the motor's missed this many readings in a row.
+/// - 9 overcurrent: 1..3 phase A..C over the limit [mA], 4..6 phase A..C at the ADC's end
+///   [ADC counts].
+/// - 10 current offset: 1..3 phase A..C, how far from the ADC's middle [counts].
+/// - 11 current sum: the three currents' sum [mA].
+/// - 13 encoder communication: 1 the commutation encoder unanswered while running (reads
+///   failed in a row), 2 the AS5048A unanswered while homing (at which reading), 3 the
+///   magnet sensor not set up at the start (1 AS5048A error flag or no answer, 2 MA600 no
+///   answer, 3 MA600 filter register invalid, 4 MA600 filter not taken), 4 an encoder
+///   unanswered while calibrating.
+/// - 14 encoder signal weak: the weakest coil amplitude, of the 4096 the sensor holds near 3250.
+/// - 16 encoder mismatch: 1 the motor's voltage, 2 the RAA2P3200's coils disagree with the
+///   position; by how much [electrical degrees].
+/// - 17 gate driver: 1 at the check, 2 while running, 3 with the winding shorted, 4 while
+///   calibrating; the DRV8323's FAULT_STATUS_1 in bits 0..10 and VGS_STATUS_2 in bits 11..21.
+/// - 18 gate driver config: 1 SPI failed, 2 a register read back wrong (its address in bits
+///   16.., what it read below), 3 a read failed, 4 the status read all ones (as 17).
+/// - 19 overspeed: [milli turns/s].
+/// - 20 calibration: the step that refused, and what it measured ([`calibration_cause`]).
+/// - 21 control overrun: how long the control loop stood still [µs].
+/// - 24 encoder frozen: the position the encoder kept sending, in its counts.
+/// - 25 encoder speed: the motor's induced voltage in percent of what the encoder's speed makes
+///   (about 0: the motor stood while the encoder said it turned; 32767: the other way).
+pub fn drive_error_detail(code: u16, cause: u8, detail: i32) -> Option<DriveErrorDetail> {
+    let known = matches!(code, 4..=11 | 13 | 14 | 16..=25);
+    (known && (cause, detail) != (0, 0)).then_some(DriveErrorDetail { code, cause, value: detail })
+}
+
+/// See [`drive_error_detail`]; says itself in words through `Display`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriveErrorDetail {
+    pub code: u16,
+    pub cause: u8,
+    pub value: i32,
+}
+
+/// The DRV8323's status bits as [`drive_error_detail`] gets them for codes 17 and 18, from
+/// bit 0: FAULT_STATUS_1, then VGS_STATUS_2 from bit 11.
+const DRV8323_BITS: [&str; 22] = [
+    "VDS overcurrent low side C",
+    "VDS overcurrent high side C",
+    "VDS overcurrent low side B",
+    "VDS overcurrent high side B",
+    "VDS overcurrent low side A",
+    "VDS overcurrent high side A",
+    "overtemperature shutdown",
+    "undervoltage lockout",
+    "gate drive fault",
+    "VDS overcurrent",
+    "fault",
+    "gate fault low side C",
+    "gate fault high side C",
+    "gate fault low side B",
+    "gate fault high side B",
+    "gate fault low side A",
+    "gate fault high side A",
+    "charge pump undervoltage",
+    "overtemperature warning",
+    "sense amplifier C overcurrent",
+    "sense amplifier B overcurrent",
+    "sense amplifier A overcurrent",
+];
+
+/// A calibration's refusal (drive error 20) by its cause: what refused, and the unit of what it
+/// measured (`""`: it measures nothing).
+pub fn calibration_cause(cause: u8) -> (&'static str, &'static str) {
+    match cause {
+        1 => ("no stored motor to keep", ""),
+        2 => ("the flash was not written", ""),
+        3 => ("the shaft went too far", "milli motor turns"),
+        4 => ("stuck at a stop", ""),
+        5 => ("no stop found", ""),
+        6 => ("the arc between the stops too short", "milli motor turns"),
+        7 => ("a spin did not reach its speed", "milli motor turns/s reached"),
+        10 => ("the resistance fit failed", "phase (0 = A)"),
+        11 => ("a phase's resistance out of range", "mΩ"),
+        12 => ("the average resistance out of range", "mΩ"),
+        13 => ("the phases' resistances too far apart", "0.1 %"),
+        14 => ("the dead-time voltage out of range", "mV"),
+        15 => ("the inductance fit failed", ""),
+        16 => ("the inductance out of range", "µH"),
+        17 => ("the torque-constant fit failed", ""),
+        18 => ("the torque constant out of range", "mNm/A"),
+        19 => ("the flux linkage split", "µWb"),
+        20 => ("the encoder's periods wrong", "periods"),
+        21 => ("the encoder saw too little motion", "milli encoder turns"),
+        22 => ("the encoder's arc too short", "milli encoder turns"),
+        23 => ("the magnet sensor's error too large", "milli degrees"),
+        24 => ("the encoder's direction wrong", ""),
+        25 => ("the encoder ratio not a whole number", "thousandths"),
+        26 => ("the encoder's ripple too large", "milli radians"),
+        27 => ("the stored magnet sensor is not the one built", "sensor (0 AS5048A, 1 MA600)"),
+        28 => ("the encoder ratio wrong", ""),
+        29 => ("the commutation fit failed", ""),
+        30 => ("the latency out of range", "µs"),
+        31 => ("the commutation offset out of range", "milli radians"),
+        32 => ("the vernier saw too little motion", "milli motor turns"),
+        33 => ("the vernier fit failed", ""),
+        34 => ("the vernier ratio wrong", "thousandths"),
+        35 => ("the homing too far off", "milli degrees"),
+        _ => ("unknown", ""),
     }
 }
 
-/// See [`drive_error_detail`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DriveErrorDetail {
-    CoilAmplitude(u16),
-    FrozenAt(u16),
-    InducedPercent(i16),
+fn phase(cause: u8) -> char {
+    match cause {
+        1 | 4 => 'A',
+        2 | 5 => 'B',
+        3 | 6 => 'C',
+        _ => '?',
+    }
+}
+
+fn celsius(f: &mut core::fmt::Formatter<'_>, v: i32) -> core::fmt::Result {
+    write!(f, "{}.{} °C", v / 10, (v % 10).abs())
+}
+
+fn volts(f: &mut core::fmt::Formatter<'_>, mv: i32) -> core::fmt::Result {
+    write!(f, "{}.{:02} V", mv / 1000, (mv % 1000).abs() / 10)
+}
+
+/// The DRV8323 bits set in `bits`, most telling first (the summary bits only where nothing
+/// says more).
+fn drv8323(f: &mut core::fmt::Formatter<'_>, bits: i32) -> core::fmt::Result {
+    let bits = bits as u32;
+    let specific = bits & !(1 << 8 | 1 << 9 | 1 << 10);
+    let shown = if specific != 0 { specific } else { bits };
+    let mut first = true;
+    for (_, name) in DRV8323_BITS.iter().enumerate().filter(|(k, _)| shown & 1 << k != 0) {
+        write!(f, "{}{name}", if first { "" } else { ", " })?;
+        first = false;
+    }
+    if first {
+        write!(f, "no status bit set")?;
+    }
+    write!(f, " (status {bits:#08x})")
 }
 
 impl core::fmt::Display for DriveErrorDetail {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match *self {
-            Self::CoilAmplitude(a) => write!(f, "coil amplitude {a} (normal about 3250, limit 1400)"),
-            Self::FrozenAt(p) => write!(f, "the encoder kept sending position {p}"),
-            Self::InducedPercent(i16::MAX) => write!(f, "the motor turned while the encoder stood"),
-            Self::InducedPercent(p) => write!(f, "the motor's voltage gave {p} % of the encoder's speed"),
+        let (cause, v) = (self.cause, self.value);
+        match (self.code, cause) {
+            (4, 1) => { write!(f, "below the limit for 15 ms at ")?; volts(f, v) }
+            (4, 2) => { write!(f, "the supply gone, at ")?; volts(f, v) }
+            (4, _) => volts(f, v),
+            (5, 1) => { write!(f, "at the trip, ")?; volts(f, v) }
+            (5, 2) => { write!(f, "the supply too high when the drive started, ")?; volts(f, v) }
+            (5, _) => volts(f, v),
+            (6, 1) => { write!(f, "at the start, the analog supply at ")?; volts(f, v) }
+            (6, _) => { write!(f, "the analog supply at ")?; volts(f, v) }
+            (7 | 22 | 23, _) => celsius(f, v),
+            (8, 1) => write!(f, "the board's NTC out of range, {v} ADC counts"),
+            (8, 2) => write!(f, "the motor's NTC reads nothing at the start ({}.{} % of the supply)", v / 10, v % 10),
+            (8, 3) => write!(f, "the motor's NTC missed {v} readings in a row"),
+            (9, 1..=3) => write!(f, "phase {} at {} mA", phase(cause), v),
+            (9, 4..=6) => write!(f, "phase {} at the ADC's end ({v} counts)", phase(cause)),
+            (10, 1..=3) => write!(f, "phase {} {v} counts off the middle", phase(cause)),
+            (11, _) => write!(f, "the currents sum to {v} mA"),
+            (13, 1) => write!(f, "the commutation encoder failed {v} reads in a row"),
+            (13, 2) => write!(f, "the AS5048A did not answer while homing (reading {v})"),
+            (13, 3) => write!(f, "the magnet sensor not set up at the start: {}", match v {
+                1 => "AS5048A error flag stays or no answer",
+                2 => "MA600 does not answer",
+                3 => "MA600 filter register invalid",
+                4 => "MA600 filter not taken",
+                _ => "unknown",
+            }),
+            (13, 4) => write!(f, "an encoder did not answer while calibrating"),
+            (14, _) => write!(f, "coil amplitude {v} (normal about 3250, limit 1400)"),
+            (16, 1) => write!(f, "the motor's voltage disagrees by {v} electrical degrees"),
+            (16, 2) => write!(f, "the coils disagree by {v} electrical degrees"),
+            (17, _) => {
+                write!(f, "{}", match cause {
+                    1 => "at the start: ",
+                    2 => "while running: ",
+                    3 => "with the winding shorted: ",
+                    4 => "while calibrating: ",
+                    _ => "",
+                })?;
+                drv8323(f, v)
+            }
+            (18, 1) => write!(f, "SPI to the DRV8323 failed"),
+            (18, 2) => write!(f, "register {} read back {:#06x}", (v as u32) >> 16, v & 0xFFFF),
+            (18, 3) => write!(f, "reading the DRV8323 failed"),
+            (18, 4) => { write!(f, "status reads all ones: ")?; drv8323(f, v) }
+            (19, _) => write!(f, "{v} milli turns/s"),
+            (20, _) => {
+                let (what, unit) = calibration_cause(cause);
+                if unit.is_empty() { write!(f, "{what}") } else { write!(f, "{what}: {v} {unit}") }
+            }
+            (21, _) => write!(f, "the control loop stood still for {v} µs"),
+            // Before 2026-12-17 a drive sent it as an i16.
+            (24, _) => write!(f, "the encoder kept sending position {}", v as u16),
+            (25, _) if v == i32::from(i16::MAX) => write!(f, "the motor turned while the encoder stood"),
+            (25, _) => write!(f, "the motor's voltage gave {v} % of the encoder's speed"),
+            _ => write!(f, "cause {cause}, measured {v}"),
         }
     }
 }
@@ -1229,7 +1419,7 @@ pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
             left_gripper: gripper_telemetry_at(buf, GRIPPER_TELEMETRY_AT)?,
             right_gripper: gripper_telemetry_at(buf, GRIPPER_TELEMETRY_AT + GRIPPER_TELEMETRY_LEN)?,
         })),
-        MSG_INFO if buf.len() == INFO_LEN || buf.len() == INFO_LEN_ALPHA9 || buf.len() == INFO_LEN_ALPHA5 => Some(RobotMsg::Info(InfoMsg {
+        MSG_INFO if [INFO_LEN, INFO_LEN_ALPHA10, INFO_LEN_ALPHA9, INFO_LEN_ALPHA5].contains(&buf.len()) => Some(RobotMsg::Info(InfoMsg {
             token: u32_at(buf, 4),
             protocol_minor: buf[8],
             // byte 9 reserved.
@@ -1261,7 +1451,14 @@ pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
                     drive: buf[238],
                     code: u16_at(buf, 239),
                     tick: u32_at(buf, 241),
-                    detail: if buf.len() >= INFO_LEN { u16_at(buf, 261) as i16 } else { 0 },
+                    cause: if buf.len() >= INFO_LEN { buf[263] } else { 0 },
+                    detail: if buf.len() >= INFO_LEN {
+                        u32_at(buf, 264) as i32
+                    } else if buf.len() >= INFO_LEN_ALPHA10 {
+                        i32::from(u16_at(buf, 261) as i16)
+                    } else {
+                        0
+                    },
                 }
             } else {
                 DriveFaultNote::NONE
@@ -1270,11 +1467,25 @@ pub fn parse_robot(buf: &[u8]) -> Option<RobotMsg> {
             cycle_max_us: if buf.len() >= INFO_LEN_ALPHA9 { u16_at(buf, 247) } else { 0 },
             supply_min: if buf.len() >= INFO_LEN_ALPHA9 { f32::from(u16_at(buf, 249)) / 100.0 } else { 0.0 },
             first_drive_limit: if buf.len() >= INFO_LEN_ALPHA9 {
-                DriveFaultNote { arm: buf[251], drive: buf[252], code: u16_at(buf, 253), tick: u32_at(buf, 255), detail: 0 }
+                DriveFaultNote { arm: buf[251], drive: buf[252], code: u16_at(buf, 253), tick: u32_at(buf, 255), cause: 0, detail: 0 }
             } else {
                 DriveFaultNote::NONE
             },
             drive_limits: if buf.len() >= INFO_LEN_ALPHA9 { u16_at(buf, 259) } else { 0 },
+            recent_drive_faults: core::array::from_fn(|k| {
+                if buf.len() < INFO_LEN {
+                    return DriveFaultNote::NONE;
+                }
+                let o = RECENT_DRIVE_FAULTS_AT + k * DRIVE_FAULT_NOTE_LEN;
+                DriveFaultNote {
+                    arm: buf[o],
+                    drive: buf[o + 1],
+                    code: u16_at(buf, o + 2),
+                    tick: u32_at(buf, o + 4),
+                    cause: buf[o + 8],
+                    detail: u32_at(buf, o + 9) as i32,
+                }
+            }),
         })),
         MSG_CONFIG_ACK if buf.len() == CONFIG_ACK_LEN => Some(RobotMsg::ConfigAck(ConfigAckMsg {
             token: u32_at(buf, 4),
@@ -1476,7 +1687,19 @@ pub fn encode_info(m: &InfoMsg, out: &mut [u8]) -> Option<usize> {
     put_u16(b, 253, m.first_drive_limit.code);
     put_u32(b, 255, m.first_drive_limit.tick);
     put_u16(b, 259, m.drive_limits);
-    put_u16(b, 261, m.first_drive_fault.detail as u16);
+    // What a host of alpha.10 reads: the detail as far as an i16 carries it.
+    put_u16(b, 261, m.first_drive_fault.detail.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16 as u16);
+    b[263] = m.first_drive_fault.cause;
+    put_u32(b, 264, m.first_drive_fault.detail as u32);
+    for (k, f) in m.recent_drive_faults.iter().enumerate() {
+        let o = RECENT_DRIVE_FAULTS_AT + k * DRIVE_FAULT_NOTE_LEN;
+        b[o] = f.arm;
+        b[o + 1] = f.drive;
+        put_u16(b, o + 2, f.code);
+        put_u32(b, o + 4, f.tick);
+        b[o + 8] = f.cause;
+        put_u32(b, o + 9, f.detail as u32);
+    }
     Some(INFO_LEN)
 }
 

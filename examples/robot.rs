@@ -432,25 +432,22 @@ fn info(robot: &Robot) -> ExitCode {
         f32::from(i.watchdog_ticks) / 2.0,
         if i.gravity_comp != 0 { "on" } else { "off" }
     );
-    let f = i.first_drive_fault;
     if i.drive_faults == 0 {
         println!("drive faults  none since the robot started");
     } else {
-        let arm = match f.arm {
-            1 => "left",
-            2 => "right",
-            _ => "?",
-        };
-        let drive = if f.drive == 8 { "the gripper".to_string() } else { format!("drive {}", f.drive) };
         println!(
-            "drive faults  {} since the robot started; the first: {arm} arm, {drive}, error {} ({}{}), at tick {} ({:.1} s after start)",
+            "drive faults  {} since the robot started; the first: {}",
             i.drive_faults,
-            f.code,
-            ruvion_protocol::wire::drive_error_name(f.code),
-            ruvion_protocol::wire::drive_error_detail(f.code, f.detail).map_or(String::new(), |d| format!(": {d}")),
-            f.tick,
-            f.tick as f64 / 2000.0
+            drive_fault(&i.first_drive_fault)
         );
+        let recent: Vec<_> = i.recent_drive_faults.iter().filter(|f| f.arm != 0).collect();
+        // The first is the only one, or the list starts with it: said once.
+        if recent.len() > 1 || recent.first().is_some_and(|f| **f != i.first_drive_fault) {
+            println!("              the latest {}, oldest first:", recent.len());
+            for f in recent {
+                println!("              - {}", drive_fault(f));
+            }
+        }
     }
     if i.supply_min > 0.0 {
         println!("supply        at least {:.2} V since the robot started (as the drives read it)", i.supply_min);
@@ -687,6 +684,24 @@ fn limits(bits: u16) -> String {
     .map(|(_, n)| n)
     .collect();
     if v.is_empty() { "none".into() } else { v.join(", ") }
+}
+
+/// A drive fault INFO noted, in words: where, the error, what its check found and when.
+fn drive_fault(f: &ruvion_protocol::wire::DriveFaultNote) -> String {
+    let arm = match f.arm {
+        1 => "left",
+        2 => "right",
+        _ => "?",
+    };
+    let drive = if f.drive == 8 { "the gripper".to_string() } else { format!("drive {}", f.drive) };
+    format!(
+        "{arm} arm, {drive}, error {} ({}{}), at tick {} ({:.1} s after start)",
+        f.code,
+        ruvion_protocol::wire::drive_error_name(f.code),
+        ruvion_protocol::wire::drive_error_detail(f.code, f.cause, f.detail).map_or(String::new(), |d| format!(": {d}")),
+        f.tick,
+        f.tick as f64 / 2000.0
+    )
 }
 
 fn describe(a: &ServiceAckMsg) -> String {
